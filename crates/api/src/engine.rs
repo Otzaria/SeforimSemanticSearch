@@ -26,7 +26,6 @@ use otzaria_semantic_search::semantic::versioning::{
     IndexVersion, ModelIdentity, ModelPackage, TextIdentity,
 };
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
@@ -48,17 +47,14 @@ pub struct OpenRequest {
     /// The ONNX Runtime shared library; `None` tries `OTZARIA_ONNX_RUNTIME`, then the
     /// platform's file name beside the graph.
     pub onnx_runtime: Option<PathBuf>,
-    /// Threads a scan uses; `None` or 0 takes the engine's default.
-    pub scan_threads: Option<usize>,
 }
 
 impl OpenRequest {
-    /// The set at `vectors_dir`, the other fields `None`.
+    /// The set at `vectors_dir`, with no `onnx_runtime`.
     pub fn new(vectors_dir: impl Into<PathBuf>) -> Self {
         Self {
             vectors_dir: vectors_dir.into(),
             onnx_runtime: None,
-            scan_threads: None,
         }
     }
 }
@@ -654,7 +650,8 @@ impl Engine {
                     onnx_runtime: request.onnx_runtime.clone(),
                     ..Default::default()
                 },
-                scan_threads: request.scan_threads.and_then(NonZeroUsize::new),
+                // A keyed set's search takes no thread count.
+                scan_threads: None,
             },
             directories.clone(),
         )?;
@@ -1107,7 +1104,6 @@ impl Engine {
             min_free_space_factor: policy
                 .min_free_space_factor
                 .unwrap_or(default.min_free_space_factor),
-            refresh_hints: false,
             force: policy.force.unwrap_or(default.force),
         };
         let report = keyed_set::compact(

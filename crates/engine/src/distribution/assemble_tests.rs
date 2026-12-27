@@ -11,10 +11,9 @@ use crate::semantic::chunk_key::ChunkKey;
 use crate::semantic::chunker::ChunkerConfig;
 use crate::semantic::oxv::codec::{Codec, CodecSpec};
 use crate::semantic::oxv::reader::Segment;
-use crate::semantic::resolve::{LiveKeySource, ResolveError};
-use crate::semantic::segment_set::{compact, CompactionPolicy, SegmentSet};
+use crate::semantic::segment_set::SegmentSet;
 use crate::semantic::versioning::{ModelIdentity, ModelPackage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 const A: &str = "otzaria/a.txt";
@@ -186,59 +185,17 @@ fn v2() -> Vec<(&'static str, &'static [usize])> {
     vec![(A, &[1, 3, 9, 2, 6]), (B, &[5, 1, 7]), (D, &[10, 4])]
 }
 
-/// A segment's slots — key, hint, codes, scale bits — its extras and its books.
-type Contents = (
-    Vec<(ChunkKey, u32, Vec<u8>, Option<u32>)>,
-    Vec<(u32, u32)>,
-    Vec<String>,
-);
-
-fn contents(segment: &Segment) -> Contents {
-    let slots = (0..segment.slot_count())
-        .map(|slot| {
-            (
-                segment.key(slot),
-                segment.hint(slot),
-                segment.vector(slot).to_vec(),
-                segment.vector_scale(slot).map(f32::to_bits),
-            )
+/// The texts whose vectors are live in `set`.
+fn live_keys(set: &SegmentSet) -> BTreeSet<ChunkKey> {
+    set.segments()
+        .iter()
+        .enumerate()
+        .flat_map(|(seg, segment)| {
+            (0..segment.slot_count())
+                .filter(move |&slot| set.is_live(seg as u16, slot))
+                .map(move |slot| segment.key(slot))
         })
-        .collect();
-    let extras = (0..segment.extra_count())
-        .map(|e| segment.extra(e))
-        .collect();
-    let books = segment.books().iter().map(|b| b.name.to_string()).collect();
-    (slots, extras, books)
-}
-
-/// The live index of a plan's library, for compaction to re-anchor on.
-struct Live(u32, BTreeMap<String, Vec<(u32, u64)>>);
-
-impl Live {
-    fn of(plan: &Plan) -> Self {
-        let mut books: BTreeMap<String, Vec<(u32, u64)>> = BTreeMap::new();
-        // An index's column holds each line's first window only.
-        for record in plan.records.iter().filter(|record| record.window == 0) {
-            books
-                .entry(plan.books.name(record.book).to_string())
-                .or_default()
-                .push((record.ordinal, record.key().column_value()));
-        }
-        Self(plan.manifest.library_version, books)
-    }
-}
-
-impl LiveKeySource for Live {
-    fn library_version(&self) -> u32 {
-        self.0
-    }
-
-    fn book_keys(&self, book: &str, out: &mut Vec<(u32, u64)>) -> Result<bool, ResolveError> {
-        Ok(self.1.get(book).is_some_and(|lines| {
-            out.extend_from_slice(lines);
-            true
-        }))
-    }
+        .collect()
 }
 
 /// A recipe with windows: small enough that every line of [`text`] has some.
@@ -254,7 +211,7 @@ fn windows_chunking() -> ChunkerConfig {
 }
 
 /// A windows plan's first windows are the plan without them; every slot gets its key's least
-/// window, the gates pass, and delta + compaction gives the newer base's slots and windows.
+/// window, the gates pass, and base + delta hold the vectors of the newer base.
 #[test]
 fn a_release_with_windows_records_each_slots_window() {
     let machine = Machine::chunked("release_windows", windows_chunking());
@@ -286,35 +243,8 @@ fn a_release_with_windows_records_each_slots_window() {
     let work = &machine.dir;
     let chain = simulate_device(&work.join("device"), &[&base1.out_dir, &delta.out_dir]).unwrap();
     assert!(coverage(&chain, &p2).complete());
-    drop(chain);
-    compact(
-        &work.join("device"),
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&Live::of(&p2)),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let compacted = SegmentSet::open(&work.join("device")).unwrap();
     let direct = simulate_device(&work.join("direct"), &[&base2.out_dir]).unwrap();
-    let windows = |segment: &Segment| -> Vec<u8> {
-        (0..segment.slot_count())
-            .map(|slot| segment.slot_window(slot))
-            .collect()
-    };
-    let (slots, extras, books) = contents(&compacted.segments()[0]);
-    let (direct_slots, direct_extras, direct_books) = contents(&direct.segments()[0]);
-    assert_eq!(slots, direct_slots);
-    assert_eq!(
-        windows(&compacted.segments()[0]),
-        windows(&direct.segments()[0])
-    );
-    // The delta snapshot removes C even when its shared vectors remain live elsewhere.
-    assert_eq!(books, direct_books);
-    assert_eq!(books, [A, B, D]);
-    assert_eq!(extras, direct_extras);
+    assert_eq!(live_keys(&chain), live_keys(&direct));
 
     for (release, plan, previous) in [
         ("base1", &p1, None),
@@ -334,9 +264,8 @@ fn a_release_with_windows_records_each_slots_window() {
     }
 }
 
-/// A base of v1, a delta to v2 installed on it and compacted on the live v2 index, is the
-/// base of v2: slot for slot, the same keys, hints, codes and scales, the same extras and
-/// books. And each passes the sidecar's gates.
+/// A base of v1 and a delta to v2 installed on it hold live the vectors a base of v2 holds,
+/// and no other. And each passes the sidecar's gates.
 #[test]
 fn delta_equals_rebuild() {
     let machine = Machine::new("delta_equals_rebuild");
@@ -363,28 +292,8 @@ fn delta_equals_rebuild() {
     let partial = coverage(&only_base, &p2);
     assert!(!partial.complete());
     assert_eq!(partial.records, 10);
-    drop(chain);
-    compact(
-        &work.join("device"),
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&Live::of(&p2)),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let compacted = SegmentSet::open(&work.join("device")).unwrap();
     let direct = simulate_device(&work.join("direct"), &[&base2.out_dir]).unwrap();
-    assert_eq!(compacted.segments().len(), 1);
-    assert_eq!(
-        contents(&compacted.segments()[0]),
-        contents(&direct.segments()[0])
-    );
-    assert_eq!(
-        compacted.segments()[0].counts(),
-        direct.segments()[0].counts()
-    );
+    assert_eq!(live_keys(&chain), live_keys(&direct));
 
     for (release, previous) in [("base1", None), ("base2", None), ("delta2", Some(&ledger1))] {
         let plan = if release == "base1" { &p1 } else { &p2 };
@@ -553,7 +462,6 @@ fn a_delta_that_ships_no_vector_installs() {
     use crate::semantic::oxv::scan::ScanRequest;
     use crate::semantic::segment_set::{install_package, InstallExpectation, InstallSource};
     use crate::semantic::versioning::EmbeddingWorker;
-    use std::collections::BTreeSet;
 
     // Book C dropped, so texts 8 and 11 leave the library; or texts 5 and 3 copied into D.
     let dropped: Vec<(&str, &[usize])> = vec![(A, &[1, 2, 3, 2, 4]), (B, &[5, 1, 6, 7])];
@@ -1273,7 +1181,7 @@ impl Machine {
 }
 
 #[test]
-fn mixed_anchor_and_inner_window_survive_compaction_with_their_own_roles() {
+fn mixed_anchor_and_inner_window_keep_their_own_roles() {
     let cfg: ChunkerConfig = serde_json::from_str(include_str!(
         "../../config/models/meivin-round2-windows-onnx/chunking.json"
     ))
@@ -1320,23 +1228,6 @@ fn mixed_anchor_and_inner_window_survive_compaction_with_their_own_roles() {
         && record.window == 0
         && record.anchor == Some(key)));
     assert!(coverage(&set, &plan).complete());
-    drop(set);
-    compact(
-        &device,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&Live::of(&plan)),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let set = SegmentSet::open(&device).unwrap();
-    assert!(coverage(&set, &plan).complete());
-    set.book_occurrences(A, &mut records);
-    assert!(records
-        .iter()
-        .any(|(candidate, record)| *candidate == key && *record == inner));
 }
 
 #[test]
@@ -1410,41 +1301,20 @@ fn delta_snapshots_replace_roles_hints_and_removed_books_without_reembedding() {
         hits.iter().all(|hit| hit.key != key),
         "removed book must not admit an old anchor occurrence"
     );
-    let score_of = |set: &SegmentSet| {
-        let hits = set
-            .scan_with(
-                &vec![1.0; set.codec().dim()],
-                &crate::semantic::oxv::scan::ScanRequest {
-                    top_k: 100,
-                    books: None,
-                    threads: 1,
-                    window_penalty: 0.04,
-                },
-                &[],
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        let hit = hits.iter().find(|hit| hit.key == key).unwrap();
-        (hit.window, hit.score.to_bits())
-    };
-    let before_compaction = score_of(&chain);
-    assert_eq!(before_compaction.0, 1);
-    compact(
-        &machine.dir.join("device"),
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        None,
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let compacted = SegmentSet::open(&machine.dir.join("device")).unwrap();
-    assert_eq!(
-        score_of(&compacted),
-        before_compaction,
-        "compaction must refresh a reused vector's own role for the unfiltered fast path"
-    );
+    let hits = chain
+        .scan_with(
+            &vec![1.0; chain.codec().dim()],
+            &crate::semantic::oxv::scan::ScanRequest {
+                top_k: 100,
+                books: None,
+                threads: 1,
+                window_penalty: 0.04,
+            },
+            &[],
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(hits.iter().find(|hit| hit.key == key).unwrap().window, 1);
     let ledger2 = Ledger::open(&delta.out_dir, Some(2)).unwrap();
     let p3 = machine.custom_plan(
         "p3",
@@ -1464,7 +1334,7 @@ fn delta_snapshots_replace_roles_hints_and_removed_books_without_reembedding() {
 }
 
 #[test]
-fn distinct_parents_in_one_book_are_retained_and_reanchored_by_compaction() {
+fn distinct_parents_in_one_book_are_retained() {
     let machine = Machine::chunked(
         "distinct_parents",
         ChunkerConfig {
@@ -1491,40 +1361,6 @@ fn distinct_parents_in_one_book_are_retained_and_reanchored_by_compaction() {
         .expect("fixture needs a shared window under different anchors")
         .0;
     assert_eq!(before.iter().filter(|(key, _)| *key == shared).count(), 2);
-    struct Moved(Live);
-    impl LiveKeySource for Moved {
-        fn library_version(&self) -> u32 {
-            self.0.library_version()
-        }
-        fn book_keys(&self, book: &str, out: &mut Vec<(u32, u64)>) -> Result<bool, ResolveError> {
-            let found = self.0.book_keys(book, out)?;
-            for (ordinal, _) in out {
-                *ordinal += 40;
-            }
-            Ok(found)
-        }
-    }
-    drop(set);
-    compact(
-        &device,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&Moved(Live::of(&plan))),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let set = SegmentSet::open(&device).unwrap();
-    let mut after = Vec::new();
-    set.book_occurrences(A, &mut after);
-    assert_eq!(after.len(), before.len());
-    for ((before_key, old), (after_key, new)) in before.iter().zip(&after) {
-        assert_eq!(before_key, after_key);
-        assert_eq!(new.hint, old.hint + 40);
-        assert_eq!(new.window, old.window);
-        assert_eq!(new.anchor, old.anchor);
-    }
 }
 
 fn with_source_hashes(plan: Plan, hashes: &[(&str, u64)]) -> Plan {
@@ -1553,7 +1389,7 @@ fn with_source_hashes(plan: Plan, hashes: &[(&str, u64)]) -> Plan {
 }
 
 #[test]
-fn source_hash_deltas_refresh_unchanged_and_metadata_only_books_and_survive_compaction() {
+fn source_hash_deltas_refresh_unchanged_and_metadata_only_books() {
     let machine = Machine::chunked("book_hash_delta", windows_chunking());
     let long = "abcdefghijklmnopqrst uvwxyz ABCDEFGHIJKLMNOP QRSTUVWXYZ";
     // A has no embedded record and lies before B in the book table.
@@ -1575,20 +1411,6 @@ fn source_hash_deltas_refresh_unchanged_and_metadata_only_books_and_survive_comp
     assert_eq!(segment.book_source_hash(B), Some(44));
     let device = machine.dir.join("device");
     let set = simulate_device(&device, &[&base.out_dir, &delta.out_dir]).unwrap();
-    assert_eq!(set.book_source_hash(A), Some(33));
-    assert_eq!(set.book_source_hash(B), Some(44));
-    drop(set);
-    compact(
-        &device,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        None,
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let set = SegmentSet::open(&device).unwrap();
     assert_eq!(set.book_source_hash(A), Some(33));
     assert_eq!(set.book_source_hash(B), Some(44));
     assert!(coverage(&set, &p2).complete());
@@ -1614,7 +1436,7 @@ fn a_legacy_plan_ignores_a_stale_windowed_book_hash_file() {
 /// `rot192-i8i4` end to end, at the stub's width: the fitted epoch is the same bytes twice
 /// and round-trips through its file; the base is format 3 and passes every gate, G8 too; a
 /// delta keeps the epoch from the ledger; the device set reaches the whole plan, its hits
-/// carry eight-byte keys, and compacting it gives the direct base's slots, still format 3.
+/// carry eight-byte keys, and it holds the direct base's vectors.
 #[test]
 fn a_rotated_release_is_format_3_end_to_end() {
     let machine = Machine::new("rotated_release");
@@ -1688,24 +1510,8 @@ fn a_rotated_release_is_format_3_end_to_end() {
     assert!(!hits.is_empty() && hits.iter().all(|hit| hit.key.is_narrow()));
     let reference = ExactReference::new(&device, &warehouse).unwrap();
     assert_eq!(reference.len() as u64, device.info().slots_live);
-    drop(device);
-    compact(
-        &work.join("device"),
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&Live::of(&p2)),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let compacted = SegmentSet::open(&work.join("device")).unwrap();
     let direct = simulate_device(&work.join("direct"), &[&base2.out_dir]).unwrap();
-    assert_eq!(compacted.segments()[0].format_version(), 3);
-    assert_eq!(
-        contents(&compacted.segments()[0]),
-        contents(&direct.segments()[0])
-    );
+    assert_eq!(live_keys(&device), live_keys(&direct));
 }
 
 /// Format 3 keeps eight bytes of a key, so two keys that share them are found, and the
@@ -1796,7 +1602,7 @@ fn alias_library(more: &[(&'static str, Vec<String>)]) -> Vec<(&'static str, Vec
 /// Short lines share a neighbour's vector in a format-3 release: they get no slot, an
 /// alias occurrence carries them, every gate passes and reports them, a scan of the
 /// neighbour's vector returns their place, a delta keeps them at its chain's threshold and
-/// refuses another, compaction keeps them, and a format-2 release refuses to alias.
+/// refuses another, and a format-2 release refuses to alias.
 #[test]
 fn short_lines_share_a_neighbours_vector_end_to_end() {
     use crate::semantic::oxv::occurrence::ALIAS_WINDOW;
@@ -1933,23 +1739,6 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
     let chain = simulate_device(&device, &[&base.out_dir, &delta.out_dir]).unwrap();
     assert!(coverage(&chain, &p2).complete());
     drop(chain);
-    compact(
-        &device,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&Live::of(&p2)),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let compacted = SegmentSet::open(&device).unwrap();
-    let rows = compacted.segments()[0]
-        .occurrences()
-        .filter(|row| row.is_alias())
-        .count();
-    assert_eq!(rows, 3);
-    assert!(coverage(&compacted, &p2).complete());
 
     // A threshold that is not one, and a ledger rebuilt without the warehouse.
     for bad in [f32::NAN, -0.1, 1.5] {
@@ -2073,8 +1862,8 @@ fn chain_library(version: u32) -> Vec<(&'static str, Vec<String>)> {
 /// How CI publishes: each release a delta against the last base's ledger and a base in the
 /// same epoch from that ledger. A device that applied base(1), delta(2) and delta(3) — the
 /// last assembled against base(2)'s ledger — answers exactly as base(3) and as
-/// base(2) + delta(3): the same live keys, records, alias occurrences and scans, before
-/// and after compaction. In `rot192-i8i4` with short lines sharing vectors, and in
+/// base(2) + delta(3): the same live keys, records, alias occurrences and scans. In
+/// `rot192-i8i4` with short lines sharing vectors, and in
 /// `i8-sym-vec`.
 #[test]
 fn a_device_on_the_delta_chain_answers_as_each_base_does() {
@@ -2194,18 +1983,5 @@ fn a_device_on_the_delta_chain_answers_as_each_base_does() {
         assert_eq!(aliases, if rotated { 2 } else { 0 });
         assert_eq!(views("long"), fresh, "base(1) + delta(2) + delta(3)");
         assert_eq!(views("short"), fresh, "base(2) + delta(3)");
-        for name in ["long", "short"] {
-            compact(
-                &dir(name),
-                &CompactionPolicy {
-                    force: true,
-                    ..CompactionPolicy::default()
-                },
-                Some(&Live::of(&p3)),
-                &CancellationToken::new(),
-            )
-            .unwrap();
-            assert_eq!(views(name), fresh, "{name}, compacted");
-        }
     }
 }

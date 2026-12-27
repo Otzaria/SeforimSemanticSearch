@@ -25,6 +25,7 @@ use crate::cancellation::CancellationToken;
 use crate::config::feature_flags::FeatureFlags;
 use crate::config::profiles::{FusionStrategy, RankingProfile, SearchProfile};
 use crate::errors::{SemanticSearchError, VectorStoreError};
+use crate::hybrid::bonus_books::BonusBooks;
 use crate::hybrid::fusion::{
     best_first, normalize_bm25_adaptive, normalize_bm25_scores, normalize_semantic_with_threshold,
 };
@@ -52,7 +53,7 @@ use crate::telemetry::SearchTelemetry;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Upper bound on semantic candidates fetched for one query.
 ///
@@ -115,6 +116,10 @@ pub struct HybridSearchParams {
     /// Invalid vectors follow the usual semantic failure path and report a
     /// [`HybridSearchResult::fallback_reason`]. `None` uses the query text's embedding.
     pub query_vector: Option<Vec<f32>>,
+    /// The books whose lines get the metadata bonuses, in a profile with
+    /// [`metadata_ranking_enabled`](RankingProfile::metadata_ranking_enabled) that does not
+    /// fuse by rank. Empty, the default: none do.
+    pub bonus_books: BonusBooks,
 }
 
 impl Default for HybridSearchParams {
@@ -129,6 +134,7 @@ impl Default for HybridSearchParams {
             feature_flags: None,
             ranking: None,
             query_vector: None,
+            bonus_books: BonusBooks::default(),
         }
     }
 }
@@ -303,7 +309,7 @@ impl SemanticSide {
     }
 
     /// Query the foundational books with `share` of `top_k` and append the lines `main`
-    /// lacks; the hits that query scanned, 0 when it did not run and `None` when it failed.
+    /// lacks; what that query was asked for and scanned, and `None` when it failed.
     ///
     /// Its filter is `filters` and the foundational facet, a subset of the main query's, so
     /// an appended line's place in `main` is its rank among them all. Skipped when `filters`
@@ -320,15 +326,15 @@ impl SemanticSide {
         resolver: &dyn CandidateResolver,
         cancel: &CancellationToken,
         telemetry: &mut SearchTelemetry,
-        main: &mut Vec<SemanticCandidate>,
-    ) -> Result<Option<u32>, SemanticSearchError> {
+        main: &mut Found,
+    ) -> Result<Option<FoundationalScan>, SemanticSearchError> {
         let user_facets = filters
             .and_then(|filters| filters.facets.as_deref())
             .unwrap_or_default();
-        if share.is_nan() || share <= 0.0 || is_foundational(user_facets) {
-            return Ok(Some(0));
+        let base_top_k = foundational_top_k(top_k, share);
+        if base_top_k == 0 || is_foundational(user_facets) {
+            return Ok(Some(FoundationalScan::default()));
         }
-        let base_top_k = (top_k as f64 * f64::from(share.min(1.0))).ceil() as usize;
         let mut base_filters = filters.cloned().unwrap_or_default();
         base_filters
             .facets
@@ -357,7 +363,7 @@ impl SemanticSide {
             }
         };
         let hits = match self {
-            Self::SelfBuilt(_) => count_u32(extras.len()),
+            Self::SelfBuilt(_) => count_u32(extras.candidates.len()),
             Self::Official(_) => base_telemetry.semantic_hits,
         };
         telemetry.semantic_hits = telemetry
@@ -375,29 +381,11 @@ impl SemanticSide {
             }
         }
 
-        fn line(candidate: &SemanticCandidate) -> (&str, u64) {
-            (
-                candidate.metadata.source_book_key.as_str(),
-                candidate.metadata.line_id,
-            )
-        }
-        let kept: Vec<bool> = {
-            let mut seen: HashSet<(&str, u64)> = HashSet::with_capacity(main.len() + extras.len());
-            seen.extend(main.iter().map(line));
-            extras
-                .iter()
-                .map(|extra| seen.insert(line(extra)))
-                .collect()
-        };
-        let before = main.len();
-        main.extend(
-            extras
-                .into_iter()
-                .zip(kept)
-                .filter_map(|(extra, kept)| kept.then_some(extra)),
-        );
-        telemetry.foundational_candidates = count_u32(main.len() - before);
-        Ok(Some(hits))
+        telemetry.foundational_candidates = main.append(extras);
+        Ok(Some(FoundationalScan {
+            top_k: count_u32(base_top_k),
+            hits,
+        }))
     }
 
     /// The semantic candidates for one query vector.
@@ -421,10 +409,17 @@ impl SemanticSide {
         resolver: &dyn CandidateResolver,
         cancel: &CancellationToken,
         telemetry: &mut SearchTelemetry,
-    ) -> Result<Vec<SemanticCandidate>, SemanticSearchError> {
+    ) -> Result<Found, SemanticSearchError> {
         let index = match self {
             Self::SelfBuilt(engine) => {
-                return engine.search_vector(query_vector, top_k, filters, cancel)
+                // Each hit is one line.
+                let candidates = engine.search_vector(query_vector, top_k, filters, cancel)?;
+                let hits = (0..count_u32(candidates.len())).collect();
+                let scores = candidates.iter().map(|c| c.similarity_score).collect();
+                return Ok(Found {
+                    scores,
+                    ..Found::new(candidates, hits)
+                });
             }
             Self::Official(index) => index,
         };
@@ -458,9 +453,10 @@ impl SemanticSide {
         let resolve_started = std::time::Instant::now();
         let lines = resolver.resolve(&hits, filters, cancel)?;
         telemetry.resolve_ms = Some(resolve_started.elapsed().as_millis() as u64);
-        let (candidates, unresolved) = candidates_of(&hits, lines, alias_penalty);
+        let (mut found, unresolved) = candidates_of(&hits, lines, alias_penalty);
+        found.scores = hits.iter().map(|hit| hit.score).collect();
         telemetry.semantic_unresolved = unresolved;
-        Ok(candidates)
+        Ok(found)
     }
 
     /// The generation of the vectors a search reads, folded into the query cache's key: a
@@ -500,6 +496,121 @@ impl SemanticSide {
     }
 }
 
+/// What the foundational-books query was asked for and scanned; zeros when it did not run.
+#[derive(Debug, Clone, Copy, Default)]
+struct FoundationalScan {
+    top_k: u32,
+    hits: u32,
+}
+
+/// How many candidates the foundational-books query asks for beside a main query for `top_k`.
+fn foundational_top_k(top_k: usize, share: f32) -> usize {
+    if share.is_nan() || share <= 0.0 {
+        return 0;
+    }
+    (top_k as f64 * f64::from(share.min(1.0))).ceil() as usize
+}
+
+/// The line a candidate names.
+fn line_of(candidate: &SemanticCandidate) -> (&str, u64) {
+    (
+        candidate.metadata.source_book_key.as_str(),
+        candidate.metadata.line_id,
+    )
+}
+
+/// The candidates of a scan: the main query's, best first, then the foundational query's that
+/// it lacked. Beside them what a shallower scan would have given ([`Self::window`]).
+#[derive(Debug, Clone, Default)]
+struct Found {
+    candidates: Vec<SemanticCandidate>,
+    /// Of each candidate, the rank its query's scan gave the hit it is a line of.
+    hits: Vec<u32>,
+    /// How many are the main query's.
+    main: usize,
+    /// The place of each candidate after the main ones in the foundational query's own list.
+    places: Vec<u32>,
+    /// The rest of that list, which the main query had: its place, hit and candidate. Only
+    /// [`Self::window`] reads it, so a copy of the whole shares it.
+    shared: Arc<Vec<(u32, u32, SemanticCandidate)>>,
+    /// Each main hit's score, best first: no line of a later hit scores more.
+    scores: Arc<[f32]>,
+}
+
+impl Found {
+    fn new(candidates: Vec<SemanticCandidate>, hits: Vec<u32>) -> Self {
+        debug_assert_eq!(candidates.len(), hits.len());
+        Self {
+            main: candidates.len(),
+            candidates,
+            hits,
+            ..Self::default()
+        }
+    }
+
+    /// Adds the lines of the foundational query's `extras` not here yet; how many.
+    fn append(&mut self, extras: Self) -> u32 {
+        let new: Vec<bool> = {
+            let mut seen: HashSet<(&str, u64)> = self.candidates.iter().map(line_of).collect();
+            extras
+                .candidates
+                .iter()
+                .map(|extra| seen.insert(line_of(extra)))
+                .collect()
+        };
+        let mut shared = Vec::new();
+        let listed = extras.candidates.into_iter().zip(extras.hits).zip(new);
+        for (place, ((extra, hit), new)) in (0u32..).zip(listed) {
+            if new {
+                self.candidates.push(extra);
+                self.hits.push(hit);
+                self.places.push(place);
+            } else {
+                shared.push((place, hit, extra));
+            }
+        }
+        self.shared = Arc::new(shared);
+        count_u32(self.places.len())
+    }
+
+    /// What a scan for `top_k` hits, and `base_top_k` of the foundational books, would have
+    /// found: the same scan's first hits. So a line two hits hold is here from the hit such a
+    /// scan reaches, and a foundational line the deeper main query had too is an extra again
+    /// when its first hits lack it.
+    fn window(&self, top_k: u32, base_top_k: u32) -> Self {
+        let (main, extras) = self.candidates.split_at(self.main);
+        let (main_hits, extra_hits) = self.hits.split_at(self.main);
+        let (candidates, hits) = main
+            .iter()
+            .zip(main_hits)
+            .filter(|(_, hit)| **hit < top_k)
+            .map(|(candidate, &hit)| (candidate.clone(), hit))
+            .unzip();
+        let mut window = Self::new(candidates, hits);
+        let mut listed: Vec<(u32, u32, &SemanticCandidate)> = self
+            .places
+            .iter()
+            .zip(extra_hits)
+            .zip(extras)
+            .map(|((&place, &hit), extra)| (place, hit, extra))
+            .chain(
+                self.shared
+                    .iter()
+                    .map(|(place, hit, extra)| (*place, *hit, extra)),
+            )
+            .filter(|&(_, hit, _)| hit < base_top_k)
+            .collect();
+        listed.sort_unstable_by_key(|&(place, ..)| place);
+        let (extras, hits) = listed
+            .into_iter()
+            .map(|(_, hit, extra)| (extra.clone(), hit))
+            .unzip();
+        window.append(Self::new(extras, hits));
+        window.scores = self.scores.clone();
+        window
+    }
+}
+
 /// The candidates the lines a resolver returned for `hits` make, and how many hits resolved
 /// to none.
 ///
@@ -511,11 +622,11 @@ fn candidates_of(
     hits: &[VectorHit],
     mut lines: Vec<ResolvedLine>,
     alias_penalty: f32,
-) -> (Vec<SemanticCandidate>, u32) {
+) -> (Found, u32) {
     // Stable, so each hit keeps its lines' order.
     lines.sort_by_key(|line| line.hit);
     let mut resolved = vec![false; hits.len()];
-    let mut candidates: Vec<SemanticCandidate> = lines
+    let mut candidates: Vec<(u32, SemanticCandidate)> = lines
         .into_iter()
         .filter_map(|line| {
             let Some(hit) = hits.get(line.hit as usize) else {
@@ -527,7 +638,7 @@ fn candidates_of(
                 return None;
             };
             resolved[line.hit as usize] = true;
-            Some(SemanticCandidate {
+            let candidate = SemanticCandidate {
                 window: line.window,
                 metadata: VectorMetadata {
                     // The store's own ids: nothing after the scan reads them.
@@ -552,14 +663,16 @@ fn candidates_of(
                         ALIAS_WINDOW => alias_penalty,
                         _ => hit.window_penalty,
                     },
-            })
+            };
+            Some((line.hit, candidate))
         })
         .collect();
     // Roles can differ even for the same shared vector. Rank each actual occurrence
     // after applying its own penalty; stable ties retain the resolver's placement.
-    candidates.sort_by(|a, b| b.similarity_score.total_cmp(&a.similarity_score));
+    candidates.sort_by(|(_, a), (_, b)| b.similarity_score.total_cmp(&a.similarity_score));
     let unresolved = resolved.iter().filter(|resolved| !**resolved).count() as u32;
-    (candidates, unresolved)
+    let (hits, candidates) = candidates.into_iter().unzip();
+    (Found::new(candidates, hits), unresolved)
 }
 
 /// Main hybrid search coordinator.
@@ -577,7 +690,6 @@ pub struct HybridCoordinator {
     embedding_cache: crate::semantic::embedding_cache::EmbeddingCache,
     telemetry: crate::telemetry::TelemetryCollector,
     normalizer: HebrewNormalizer,
-    metadata_ranker: crate::hybrid::metadata_ranker::MetadataRanker,
 }
 
 /// What every search computes before it looks anything up.
@@ -618,7 +730,9 @@ pub struct PreparedSemantic {
     fresh_embedding: Option<(String, Vec<f32>)>,
     top_k: u32,
     semantic_hits: u32,
-    foundational_hits: u32,
+    foundational: FoundationalScan,
+    /// These are all the hits there are: both queries ran out, and nothing of them was cut.
+    ran_out: bool,
 }
 
 impl PreparedSemantic {
@@ -634,7 +748,7 @@ impl PreparedSemantic {
 
     /// How many hits the foundational-books query scanned; 0 when it did not run or failed.
     pub fn foundational_hits(&self) -> u32 {
-        self.foundational_hits
+        self.foundational.hits
     }
 
     /// The main query's candidate window.
@@ -647,14 +761,87 @@ impl PreparedSemantic {
         self.semantic.complete
     }
 
-    /// The same half for another search with the same query, starting now.
-    pub fn again(&self) -> Self {
-        let mut again = self.clone();
-        again.setup.started = std::time::Instant::now();
-        again.setup.telemetry.embedding_latency_ms = None;
-        again.fresh_embedding = None;
-        again
+    /// No deeper search would scan more: its candidates are at the cap, or both queries ran out.
+    pub fn is_whole(&self) -> bool {
+        self.top_k as usize >= MAX_SEMANTIC_CANDIDATES || self.ran_out
     }
+
+    /// Whether the set has hits past these that the fusion would take. A count of lines does not
+    /// say so: a line of several windows takes several hits.
+    pub fn has_more(&self) -> bool {
+        if !self.semantic.healthy || self.ran_out {
+            return false;
+        }
+        // Best first: past a hit the fusion leaves out it leaves out all.
+        let last = (self.semantic_hits as usize)
+            .checked_sub(1)
+            .and_then(|at| self.semantic.found.scores.get(at));
+        last.is_none_or(|&score| {
+            !leaves_out(&self.setup.ranking_profile, self.setup.requested, score)
+        })
+    }
+
+    /// The lines found, `(book key, line index)`, in the order fusion takes them, without those
+    /// it leaves out: under rank fusion, those below the semantic threshold. A line found in
+    /// several windows comes once for each.
+    pub fn lines(&self) -> impl Iterator<Item = (&str, u64)> {
+        let (profile, mode) = (&self.setup.ranking_profile, self.setup.requested);
+        self.semantic
+            .found
+            .candidates
+            .iter()
+            .filter(move |candidate| !leaves_out(profile, mode, candidate.similarity_score))
+            .map(|candidate| {
+                let line = &candidate.metadata;
+                (line.source_book_key.as_str(), line.segment)
+            })
+    }
+
+    /// Gives [`Self::lines`], in order, these identical-text keys (0 = none) in place of their
+    /// `line_hash`.
+    pub fn set_line_hashes(&mut self, hashes: &[u64]) {
+        let (profile, mode) = (&self.setup.ranking_profile, self.setup.requested);
+        let lines = self
+            .semantic
+            .found
+            .candidates
+            .iter_mut()
+            .filter(|candidate| !leaves_out(profile, mode, candidate.similarity_score));
+        for (candidate, &hash) in lines.zip(hashes) {
+            candidate.metadata.line_hash = hash;
+        }
+    }
+
+    /// The same half for another search with the same query, starting now.
+    pub fn again(mut self) -> Self {
+        self.setup.started = std::time::Instant::now();
+        self.setup.telemetry.embedding_latency_ms = None;
+        self.fresh_embedding = None;
+        self
+    }
+}
+
+/// The normalized score below which a semantic candidate counts as unrelated.
+fn semantic_threshold(profile: &RankingProfile) -> f32 {
+    if profile.semantic_threshold.is_finite() {
+        profile.semantic_threshold.clamp(0.0, 1.0)
+    } else {
+        SEMANTIC_RELEVANCE_THRESHOLD
+    }
+}
+
+/// Whether the fusion drops the candidates [below the threshold](semantic_threshold). Rank fusion
+/// ignores score magnitudes, so a threshold only has meaning there if they are excluded.
+/// Weighted/adaptive fusion, and a single-source mode, keep them to preserve semantic-only paging
+/// and grouping.
+fn excludes_unrelated(profile: &RankingProfile, mode: SearchMode) -> bool {
+    mode == SearchMode::Hybrid && matches!(profile.fusion_strategy, FusionStrategy::RRF { .. })
+}
+
+/// Whether a search in `mode` leaves a semantic candidate of `score` out of its fusion.
+fn leaves_out(profile: &RankingProfile, mode: SearchMode, score: f32) -> bool {
+    excludes_unrelated(profile, mode)
+        && normalize_semantic_with_threshold(&[score], semantic_threshold(profile))[0] <= 0.0
 }
 
 struct FusionContext<'a> {
@@ -662,7 +849,7 @@ struct FusionContext<'a> {
     mode: SearchMode,
     profile: &'a RankingProfile,
     query_features: &'a QueryFeatures,
-    query_facets: &'a [String],
+    bonus_books: &'a BonusBooks,
 }
 
 impl HybridCoordinator {
@@ -692,7 +879,6 @@ impl HybridCoordinator {
             embedding_cache: crate::semantic::embedding_cache::EmbeddingCache::new(500),
             telemetry: crate::telemetry::TelemetryCollector::new(),
             normalizer: HebrewNormalizer::new(),
-            metadata_ranker: crate::hybrid::metadata_ranker::MetadataRanker::default(),
         }
     }
 
@@ -778,6 +964,7 @@ impl HybridCoordinator {
                 &lexical_candidates,
                 &setup.ranking_profile,
                 &params.feature_flags,
+                &params.bonus_books,
                 [
                     resolver.generation(),
                     semantic_guard
@@ -895,8 +1082,51 @@ impl HybridCoordinator {
             fresh_embedding: None,
             top_k: count_u32(top_k),
             semantic_hits: 0,
-            foundational_hits: 0,
+            foundational: FoundationalScan::default(),
+            ran_out: false,
         })
+    }
+
+    /// What of `prepared` [`Self::prepare_semantic`] would have found for `params`, a search with
+    /// the same query and a window no wider: its scan's first hits, their lines alone.
+    ///
+    /// The official set's unfiltered scan fetches in proportion to the hits asked for, so a scan
+    /// that shallow may itself miss a hit of this window: one whose role takes no penalty, behind
+    /// several times the window of penalized ones. The deeper scan has it.
+    pub fn window(
+        &self,
+        prepared: &PreparedSemantic,
+        params: &HybridSearchParams,
+    ) -> PreparedSemantic {
+        let profile = &prepared.setup.ranking_profile;
+        let top_k = self.semantic_top_k(params, profile);
+        let base = match prepared.foundational.top_k {
+            0 => 0,
+            _ => count_u32(foundational_top_k(
+                top_k,
+                profile.foundational_candidate_share,
+            )),
+        };
+        let top_k = count_u32(top_k);
+        PreparedSemantic {
+            setup: prepared.setup.clone(),
+            semantic: SemanticOutcome {
+                found: prepared.semantic.found.window(top_k, base),
+                healthy: prepared.semantic.healthy,
+                failure: prepared.semantic.failure.clone(),
+                complete: prepared.semantic.complete,
+            },
+            fresh_embedding: prepared.fresh_embedding.clone(),
+            top_k,
+            semantic_hits: prepared.semantic_hits.min(top_k),
+            foundational: FoundationalScan {
+                top_k: base,
+                hits: prepared.foundational.hits.min(base),
+            },
+            ran_out: prepared.ran_out
+                && prepared.semantic_hits <= top_k
+                && prepared.foundational.hits <= base,
+        }
     }
 
     /// Whether a search for `query` with `params` consults the semantic path at all: not one
@@ -1160,7 +1390,7 @@ impl HybridCoordinator {
     ) -> Result<PreparedSemantic, SemanticSearchError> {
         let top_k = self.semantic_top_k(params, &setup.ranking_profile);
         let mut semantic_hits = 0;
-        let mut foundational_hits = 0;
+        let mut foundational = FoundationalScan::default();
 
         // A vector this query had to embed, kept out of the embedding cache until the last
         // checkpoint has passed: a cancelled search writes to neither cache.
@@ -1216,14 +1446,14 @@ impl HybridCoordinator {
                             cancel,
                             &mut setup.telemetry,
                         )
-                        .map(|candidates| (vector, candidates))
+                        .map(|found| (vector, found))
                     }) {
-                        Ok((vector, mut candidates)) => {
+                        Ok((vector, mut found)) => {
                             semantic_hits = match side {
-                                SemanticSide::SelfBuilt(_) => count_u32(candidates.len()),
+                                SemanticSide::SelfBuilt(_) => count_u32(found.candidates.len()),
                                 SemanticSide::Official(_) => setup.telemetry.semantic_hits,
                             };
-                            let foundational = side.append_foundational(
+                            let scanned = side.append_foundational(
                                 &vector,
                                 top_k,
                                 params.filters.as_ref(),
@@ -1233,10 +1463,10 @@ impl HybridCoordinator {
                                 resolver,
                                 cancel,
                                 &mut setup.telemetry,
-                                &mut candidates,
+                                &mut found,
                             )?;
-                            foundational_hits = foundational.unwrap_or(0);
-                            SemanticOutcome::ok(candidates, foundational.is_some())
+                            foundational = scanned.unwrap_or_default();
+                            SemanticOutcome::ok(found, scanned.is_some())
                         }
                         // Abandoned, not failed: nothing to degrade to, because nobody is
                         // waiting for the lexical results either.
@@ -1254,13 +1484,18 @@ impl HybridCoordinator {
             }
         };
 
+        let top_k = count_u32(top_k);
+        let ran_out = semantic.healthy
+            && semantic_hits < top_k
+            && (foundational.top_k == 0 || foundational.hits < foundational.top_k);
         Ok(PreparedSemantic {
             setup,
             semantic,
             fresh_embedding,
-            top_k: count_u32(top_k),
+            top_k,
             semantic_hits,
-            foundational_hits,
+            foundational,
+            ran_out,
         })
     }
 
@@ -1276,6 +1511,7 @@ impl HybridCoordinator {
         // Fusion is cheap next to the scan behind it, but its result would only be thrown
         // away.
         cancel.checkpoint()?;
+        let semantic_more = prepared.has_more();
         let PreparedSemantic {
             setup,
             semantic,
@@ -1322,22 +1558,17 @@ impl HybridCoordinator {
             SearchMode::Hybrid => requested_alpha,
         };
 
-        let sem_len = semantic.candidates.len().min(u32::MAX as usize) as u32;
+        let sem_len = semantic.found.candidates.len().min(u32::MAX as usize) as u32;
         let fusion_start = std::time::Instant::now();
-        let query_facets = params
-            .filters
-            .as_ref()
-            .and_then(|filters| filters.facets.as_deref())
-            .unwrap_or_default();
         let fused = self.fuse_candidates(
             lexical_candidates,
-            semantic.candidates,
+            semantic.found.candidates,
             FusionContext {
                 alpha,
                 mode,
                 profile: &ranking_profile,
                 query_features: &query_features,
-                query_facets,
+                bonus_books: &params.bonus_books,
             },
         );
         let fused_count = fused.len().min(u32::MAX as usize) as u32;
@@ -1412,6 +1643,7 @@ impl HybridCoordinator {
             group_count,
             search_mode: mode,
             semantic_available: semantic.healthy,
+            semantic_more,
             fallback_reason: semantic.failure,
             latency_ms,
             confidence,
@@ -1481,7 +1713,7 @@ impl HybridCoordinator {
             mode,
             profile,
             query_features,
-            query_facets,
+            bonus_books,
         } = context;
         let mut lexical_by_id: HashMap<(String, u64), (usize, LexicalCandidate)> = HashMap::new();
         for (rank, candidate) in lexical.into_iter().enumerate() {
@@ -1544,18 +1776,14 @@ impl HybridCoordinator {
             .iter()
             .map(|(_, candidate)| candidate.similarity_score)
             .collect();
-        let threshold = if profile.semantic_threshold.is_finite() {
-            profile.semantic_threshold.clamp(0.0, 1.0)
-        } else {
-            SEMANTIC_RELEVANCE_THRESHOLD
-        };
-        let norm_sem = normalize_semantic_with_threshold(&sem_scores, threshold);
+        let norm_sem = normalize_semantic_with_threshold(&sem_scores, semantic_threshold(profile));
         // In a single-source mode too, so the foundational bonus is in the same units.
         let rrf_k = match profile.fusion_strategy {
             FusionStrategy::RRF { k } => Some(k.max(1)),
             _ => None,
         };
         let foundational_on = profile.foundational_bonus > 0.0;
+        let excludes_unrelated = excludes_unrelated(profile, mode);
 
         let mut fused_map: HashMap<(String, u64), FusedCandidate> =
             HashMap::with_capacity(lexical.len() + semantic.len());
@@ -1600,27 +1828,13 @@ impl HybridCoordinator {
         {
             // Where the semantic path placed the line, the order ties fall in.
             let position = u32::try_from(position).unwrap_or(u32::MAX);
-            // RRF ignores score magnitudes, so a threshold only has meaning if
-            // candidates below it are excluded. Weighted/adaptive fusion, and a
-            // single-source mode, keep them to preserve semantic-only paging and grouping.
-            if normalized <= 0.0 && rrf_k.is_some() && mode == SearchMode::Hybrid {
+            if normalized <= 0.0 && excludes_unrelated {
                 continue;
             }
             let line_id = candidate.metadata.line_id;
             let contribution = rrf_k
                 .map(|k| 1.0 / (k as f32 + semantic_rank as f32 + 1.0))
                 .unwrap_or((1.0 - alpha) * normalized);
-            let metadata_bonus = if profile.metadata_ranking_enabled && rrf_k.is_none() {
-                self.metadata_ranker
-                    .compute_signal(
-                        &candidate.metadata.source_book_key,
-                        &candidate.metadata.facets,
-                        query_facets,
-                    )
-                    .total
-            } else {
-                0.0
-            };
 
             match fused_map.get_mut(&(candidate.metadata.source_book_key.clone(), line_id)) {
                 // Found by both engines: keep the lexical text and record both
@@ -1631,7 +1845,7 @@ impl HybridCoordinator {
                     existing.semantic_window = Some(candidate.window);
                     existing.normalized_semantic = Some(normalized);
                     existing.semantic_position = Some(position);
-                    existing.fused_score += contribution + metadata_bonus;
+                    existing.fused_score += contribution;
                     if mode == SearchMode::Hybrid && rrf_k.is_none() {
                         existing.fused_score += profile.agreement_bonus.max(0.0);
                     }
@@ -1662,7 +1876,7 @@ impl HybridCoordinator {
                             raw_semantic_score: Some(candidate.similarity_score),
                             semantic_window: Some(candidate.window),
                             normalized_semantic: Some(normalized),
-                            fused_score: contribution + metadata_bonus,
+                            fused_score: contribution,
                             semantic_position: Some(position),
                             lexical_weight: alpha,
                             semantic_weight: 1.0 - alpha,
@@ -1683,6 +1897,12 @@ impl HybridCoordinator {
             }
         }
         if rrf_k.is_none() {
+            // Whichever side found the line.
+            if profile.metadata_ranking_enabled && !bonus_books.is_empty() {
+                for candidate in &mut results {
+                    candidate.fused_score += bonus_books.bonus(&candidate.file_path);
+                }
+            }
             let phrase_bonus = if query_features.quoted_phrases.is_empty() {
                 0.0
             } else {
@@ -2000,10 +2220,6 @@ impl HybridCoordinator {
         self.embedding_cache.stats()
     }
 
-    pub fn metadata_ranker(&self) -> &crate::hybrid::metadata_ranker::MetadataRanker {
-        &self.metadata_ranker
-    }
-
     pub fn clear_query_cache(&self) {
         self.query_cache.clear();
     }
@@ -2012,7 +2228,7 @@ impl HybridCoordinator {
 /// Outcome of consulting the semantic path for one query.
 #[derive(Debug, Clone)]
 struct SemanticOutcome {
-    candidates: Vec<SemanticCandidate>,
+    found: Found,
     /// Whether the semantic path ran and returned successfully. Finding nothing
     /// still counts as healthy.
     healthy: bool,
@@ -2023,9 +2239,9 @@ struct SemanticOutcome {
 }
 
 impl SemanticOutcome {
-    fn ok(candidates: Vec<SemanticCandidate>, complete: bool) -> Self {
+    fn ok(found: Found, complete: bool) -> Self {
         Self {
-            candidates,
+            found,
             healthy: true,
             failure: None,
             complete,
@@ -2034,7 +2250,7 @@ impl SemanticOutcome {
 
     fn failed(reason: String) -> Self {
         Self {
-            candidates: Vec::new(),
+            found: Found::default(),
             healthy: false,
             failure: Some(reason),
             complete: false,
@@ -2045,7 +2261,7 @@ impl SemanticOutcome {
     /// semantic path and there is nothing to report.
     fn skipped() -> Self {
         Self {
-            candidates: Vec::new(),
+            found: Found::default(),
             healthy: false,
             failure: None,
             complete: true,
@@ -2115,6 +2331,7 @@ fn hash_search_inputs(
     lexical: &[LexicalCandidate],
     profile: &RankingProfile,
     flags: &Option<FeatureFlags>,
+    bonus_books: &BonusBooks,
     generations: [u64; 2],
 ) -> [u8; 32] {
     fn feed(hasher: &mut Sha256, bytes: &[u8]) {
@@ -2129,6 +2346,7 @@ fn hash_search_inputs(
     feed(&mut hasher, format!("{filters:?}").as_bytes());
     feed(&mut hasher, format!("{profile:?}").as_bytes());
     feed(&mut hasher, format!("{flags:?}").as_bytes());
+    feed(&mut hasher, format!("{bonus_books:?}").as_bytes());
 
     for candidate in lexical {
         feed(&mut hasher, &candidate.line_id.to_le_bytes());
@@ -3352,8 +3570,8 @@ mod tests {
     // ── ranking parameters per search ──
 
     /// The fusion exactly as it stood before its numbers became parameters: the body of
-    /// `fuse_candidates` at 1865ba0, verbatim, with `self`'s metadata ranker passed in and the
-    /// two constants it read at the values they had.
+    /// `fuse_candidates` at 1865ba0, verbatim, with the two constants it read at the
+    /// values they had.
     ///
     /// Frozen on purpose. It is what "the defaults reproduce the ranking" is measured against,
     /// so it must not follow the code it checks; a deliberate change to the default ranking —
@@ -3362,9 +3580,9 @@ mod tests {
     /// scored alike — is shown as the resolver placed it. That order, and the position it
     /// reads, are the only lines that differ from 1865ba0; every score is as it was. And
     /// another: under RRF a single-source mode scores by rank too, and only a hybrid search
-    /// drops the semantic candidates below the threshold.
+    /// drops the semantic candidates below the threshold. And a third: the metadata bonus is
+    /// gone from here, now given to the books the host names (none here).
     fn fuse_before_profile_parameters(
-        metadata_ranker: &crate::hybrid::metadata_ranker::MetadataRanker,
         lexical: Vec<LexicalCandidate>,
         semantic: Vec<SemanticCandidate>,
         context: FusionContext<'_>,
@@ -3377,7 +3595,7 @@ mod tests {
             mode,
             profile,
             query_features,
-            query_facets,
+            bonus_books: _,
         } = context;
         let mut lexical_by_id: HashMap<(String, u64), (usize, LexicalCandidate)> = HashMap::new();
         for (rank, candidate) in lexical.into_iter().enumerate() {
@@ -3502,17 +3720,6 @@ mod tests {
             let contribution = rrf_k
                 .map(|k| 1.0 / (k as f32 + semantic_rank as f32 + 1.0))
                 .unwrap_or((1.0 - alpha) * normalized);
-            let metadata_bonus = if profile.metadata_ranking_enabled && rrf_k.is_none() {
-                metadata_ranker
-                    .compute_signal(
-                        &candidate.metadata.source_book_key,
-                        &candidate.metadata.facets,
-                        query_facets,
-                    )
-                    .total
-            } else {
-                0.0
-            };
 
             match fused_map.get_mut(&(candidate.metadata.source_book_key.clone(), line_id)) {
                 // Found by both engines: keep the lexical text and record both
@@ -3523,7 +3730,7 @@ mod tests {
                     existing.semantic_window = Some(candidate.window);
                     existing.normalized_semantic = Some(normalized);
                     existing.semantic_position = Some(position);
-                    existing.fused_score += contribution + metadata_bonus;
+                    existing.fused_score += contribution;
                     if mode == SearchMode::Hybrid && rrf_k.is_none() {
                         existing.fused_score += profile.agreement_bonus.max(0.0);
                     }
@@ -3551,7 +3758,7 @@ mod tests {
                             raw_semantic_score: Some(candidate.similarity_score),
                             semantic_window: Some(candidate.window),
                             normalized_semantic: Some(normalized),
-                            fused_score: contribution + metadata_bonus,
+                            fused_score: contribution,
                             semantic_position: Some(position),
                             lexical_weight: alpha,
                             semantic_weight: 1.0 - alpha,
@@ -3734,7 +3941,7 @@ mod tests {
             line(2, "c.txt", 3),
             line(0, "a.txt", 7),
         ];
-        let (candidates, unresolved) = candidates_of(&hits, lines, 0.04);
+        let (Found { candidates, .. }, unresolved) = candidates_of(&hits, lines, 0.04);
         let order: Vec<(&str, u64)> = candidates
             .iter()
             .map(|candidate| {
@@ -3779,7 +3986,7 @@ mod tests {
             title: String::new(),
             reference: String::new(),
         };
-        let (candidates, unresolved) = candidates_of(
+        let (Found { candidates, .. }, unresolved) = candidates_of(
             &hits,
             vec![line(0, 10, 1), line(1, 20, 0), line(2, 30, 0)],
             0.04,
@@ -3798,7 +4005,7 @@ mod tests {
 
         // A short line found through the neighbour whose vector it shares takes the alias
         // penalty, not the window penalty, and its neighbour none.
-        let (candidates, _) = candidates_of(
+        let (Found { candidates, .. }, _) = candidates_of(
             &hits[..1],
             vec![line(0, 10, 0), line(0, 11, ALIAS_WINDOW)],
             0.1,
@@ -3844,7 +4051,7 @@ mod tests {
             title: String::new(),
             facets: Vec::new().into(),
         };
-        let (candidates, unresolved) =
+        let (Found { candidates, .. }, unresolved) =
             candidates_of(&[hit], vec![line(ALIAS_WINDOW), line(1)], 0.01);
         assert_eq!(unresolved, 0);
         assert_eq!(candidates.len(), 2);
@@ -3907,12 +4114,12 @@ mod tests {
             .collect();
         // A worse hit's line, after them all.
         resolved.insert(3, line(1, "otzaria/f.txt", 3));
-        let (candidates, unresolved) = candidates_of(&hits, resolved, 0.04);
+        let (Found { candidates, .. }, unresolved) = candidates_of(&hits, resolved, 0.04);
         assert_eq!(unresolved, 0);
 
         let coordinator = HybridCoordinator::new(None);
         let features = analyze_query("שאילתה כלשהי");
-        let facets = ["/era/תנך".to_string()];
+        let books = BonusBooks::default();
         let mut checked = 0;
         for preset in [
             SearchProfile::Fast,
@@ -3940,7 +4147,7 @@ mod tests {
                                     mode,
                                     profile: &profile,
                                     query_features: &features,
-                                    query_facets: &facets,
+                                    bonus_books: &books,
                                 },
                             )
                             .into_iter()
@@ -3971,7 +4178,7 @@ mod tests {
         let berachot = "otzaria/mishna/berachot.txt";
         let profile = RankingProfile::from_profile(SearchProfile::Balanced);
         let features = analyze_query(LINE_ONE);
-        let facets: [String; 0] = [];
+        let books = BonusBooks::default();
         for (mode, alpha) in [(SearchMode::Hybrid, 0.3), (SearchMode::SemanticOnly, 0.0)] {
             let fused = coordinator.fuse_candidates(
                 vec![lexical(7, LINE_ONE, 12.0)],
@@ -3984,7 +4191,7 @@ mod tests {
                     mode,
                     profile: &profile,
                     query_features: &features,
-                    query_facets: &facets,
+                    bonus_books: &books,
                 },
             );
             let line = |book: &str| {
@@ -4009,8 +4216,8 @@ mod tests {
     /// fusion still treats as 1; a threshold that is not a number and thresholds either side
     /// of the candidates; every mode at the alphas it runs with; and candidates that reach
     /// the edges — the same line twice on either side, NaN and infinite BM25 scores, negative
-    /// and NaN cosines, line hashes shared for the duplicate penalty, facets for the metadata
-    /// bonus. And the alpha each preset asks for, for every query type.
+    /// and NaN cosines, line hashes shared for the duplicate penalty. And the
+    /// alpha each preset asks for, for every query type.
     #[test]
     fn the_default_parameters_rank_exactly_as_the_constants_did() {
         let coordinator = HybridCoordinator::new(None);
@@ -4050,7 +4257,7 @@ mod tests {
             Some(FusionStrategy::Adaptive),
         ];
         let queries = ["\"בראשית ברא\" אלקים", "בראשית ברא אלקים את", "מה"];
-        let facets = ["/era/תנך".to_string()];
+        let books = BonusBooks::default();
 
         let mut compared = 0;
         for preset in [
@@ -4082,7 +4289,7 @@ mod tests {
                                         mode,
                                         profile: &profile,
                                         query_features: &features,
-                                        query_facets: &facets,
+                                        bonus_books: &books,
                                     };
                                     let now = coordinator.fuse_candidates(
                                         lexical.clone(),
@@ -4090,7 +4297,6 @@ mod tests {
                                         context(),
                                     );
                                     let before = fuse_before_profile_parameters(
-                                        coordinator.metadata_ranker(),
                                         lexical.clone(),
                                         semantic.clone(),
                                         context(),
@@ -4479,7 +4685,7 @@ mod tests {
                             ..RankingProfile::default()
                         },
                         query_features: &features,
-                        query_facets: &[],
+                        bonus_books: &BonusBooks::default(),
                     },
                 )
                 .iter()
@@ -4566,15 +4772,114 @@ mod tests {
     fn prepared_lines(prepared: &PreparedSemantic) -> Vec<(&str, u64)> {
         prepared
             .semantic
+            .found
             .candidates
             .iter()
-            .map(|candidate| {
-                (
-                    candidate.metadata.source_book_key.as_str(),
-                    candidate.metadata.line_id,
-                )
-            })
+            .map(line_of)
             .collect()
+    }
+
+    /// The window of a deep scan is what a scan that deep finds: also of a line whose better
+    /// occurrence is past it, and of a foundational line only the deeper main query has.
+    #[test]
+    fn a_window_of_a_deep_scan_is_the_shallower_scan() {
+        const ALIAS: f32 = 0.04;
+        let hit = |n: u32| VectorHit {
+            window_penalty: 0.01,
+            applied_penalty: 0.0,
+            score: 0.9 - n as f32 / 500.0,
+            key: crate::semantic::chunk_key::ChunkKey::of(&format!("[PASSAGE] {n}")),
+            records: Vec::new(),
+            window: 0,
+            seg: 0,
+            slot: n,
+        };
+        // What a resolver gives: a line again only for a better score.
+        let find = |lines: &[(u32, u64, u8)], top_k: u32| -> Found {
+            let hits: Vec<VectorHit> = (0..top_k).map(hit).collect();
+            let mut best: HashMap<u64, f32> = HashMap::new();
+            let lines = lines
+                .iter()
+                .filter(|&&(of, line, window)| {
+                    let penalty = match window {
+                        0 => 0.0,
+                        ALIAS_WINDOW => ALIAS,
+                        _ => 0.01,
+                    };
+                    of < top_k && {
+                        let score = hit(of).score - penalty;
+                        let better = best.get(&line).is_none_or(|&held| score > held);
+                        if better {
+                            best.insert(line, score);
+                        }
+                        better
+                    }
+                })
+                .map(|&(hit, line_id, window)| ResolvedLine {
+                    window,
+                    hit,
+                    line_id,
+                    file_path: "a.txt".to_string(),
+                    section_id: 0,
+                    line_hash: 0,
+                    segment: line_id,
+                    is_pdf: false,
+                    facets: Vec::<String>::new().into(),
+                    title: String::new(),
+                    reference: String::new(),
+                })
+                .collect();
+            candidates_of(&hits, lines, ALIAS).0
+        };
+        // Main hits 0..24; every third line is found again two or more hits on, and lines 40..46
+        // are foundational: the main query has them late, their own query at once.
+        let main: Vec<(u32, u64, u8)> = (0..24u32)
+            .flat_map(|n| {
+                let line = u64::from(n);
+                let again = (n % 3 == 0).then_some((n, line, ALIAS_WINDOW));
+                let own = (n % 3 != 0).then_some((n, line, (n % 2) as u8));
+                let better = (n >= 5 && n % 3 == 2).then(|| (n, line - 5, 0));
+                let late = (n >= 18).then_some((n, line + 22, 0));
+                [again, own, better, late].into_iter().flatten()
+            })
+            .collect();
+        let base: Vec<(u32, u64, u8)> = (0..12u32).map(|n| (n, 40 + u64::from(n), 0)).collect();
+        let scan = |top_k: u32| {
+            let mut found = find(&main, top_k);
+            found.append(find(&base, top_k.div_ceil(2)));
+            found
+        };
+        let list = |found: &Found| -> Vec<(u64, u32, u8)> {
+            found
+                .candidates
+                .iter()
+                .map(|c| {
+                    let score = c.similarity_score.to_bits();
+                    (c.metadata.line_id, score, c.window)
+                })
+                .collect()
+        };
+        let deep = scan(24);
+        assert!(!deep.shared.is_empty(), "lines both queries found");
+        let (mut moved, mut back) = (false, false);
+        for top_k in 1..=24 {
+            let (window, shallow) = (deep.window(top_k, top_k.div_ceil(2)), scan(top_k));
+            assert_eq!(list(&window), list(&shallow), "{top_k}");
+            assert_eq!(window.main, shallow.main);
+            moved |= window.candidates.iter().any(|c| {
+                let line = c.metadata.line_id;
+                let first = deep.candidates.iter().find(|d| d.metadata.line_id == line);
+                first.is_some_and(|d| d.similarity_score > c.similarity_score)
+            });
+            back |= window.candidates[window.main..].iter().any(|c| {
+                let line = c.metadata.line_id;
+                deep.candidates[..deep.main]
+                    .iter()
+                    .any(|d| d.metadata.line_id == line)
+            });
+        }
+        assert!(moved, "a line whose better occurrence is past the window");
+        assert!(back, "a foundational line the deeper main query has");
     }
 
     /// The foundational bonus is added once to a foundational book's line — whether one side
@@ -4645,7 +4950,7 @@ mod tests {
                             mode,
                             profile: &profile,
                             query_features: &features,
-                            query_facets: &[],
+                            bonus_books: &BonusBooks::default(),
                         },
                     )
                 };
@@ -4698,7 +5003,7 @@ mod tests {
                     mode,
                     profile: &profile,
                     query_features: &features,
-                    query_facets: &[],
+                    bonus_books: &BonusBooks::default(),
                 },
             )
         };

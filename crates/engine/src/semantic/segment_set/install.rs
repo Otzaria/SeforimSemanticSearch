@@ -254,8 +254,8 @@ pub struct ApplyReport {
     pub already_applied: bool,
 }
 
-/// The points an install — or a retirement of `PREVIOUS` — can be cut off at, for the tests
-/// that prove each one recoverable.
+/// The points an install — or a retirement of `PREVIOUS`, or a scrub — can be cut off at or
+/// met by another process, for the tests that prove each one recoverable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     Staged,
@@ -263,8 +263,10 @@ pub(crate) enum Step {
     GenerationWritten,
     PreviousWritten,
     CurrentFlipped,
-    /// [`retire_previous`](super::retire_previous): `PREVIOUS` removed, nothing collected.
+    /// [`retire_previous`](crate::semantic::keyed_set::retire_previous): `PREVIOUS` removed, nothing collected.
     PreviousRetired,
+    /// [`scrub`](crate::semantic::keyed_set::scrub): damaged bytes read, no verdict written.
+    DamageRead,
 }
 
 #[cfg(test)]

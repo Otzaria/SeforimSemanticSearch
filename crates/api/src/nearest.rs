@@ -11,7 +11,7 @@ use otzaria_semantic_search::semantic::oxv::occurrence::ALIAS_WINDOW;
 use otzaria_semantic_search::semantic::resolve::{ResolvedLine, VectorHit};
 use otzaria_semantic_search::semantic::types::SearchFilters;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// Most points one [`Engine::nearest`] call starts from.
@@ -291,8 +291,13 @@ impl Engine {
          -> Result<Vec<Found>> {
             let mut resolved = vec![false; hits.len()];
             let mut found = Vec::new();
+            // Best first: a line several hits hold is the best one's.
+            let mut seen = HashSet::new();
             for line in lines {
                 cancel_check(cancel)?;
+                if !seen.insert((line.file_path.clone(), line.line_id)) {
+                    continue;
+                }
                 let index = line.hit as usize;
                 let hit = &hits[index];
                 resolved[index] = true;

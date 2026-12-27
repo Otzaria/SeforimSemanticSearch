@@ -296,11 +296,6 @@ impl SegmentBuilder {
         self.tombstones = keys.into_iter().map(|key| key.0).collect();
     }
 
-    /// A later book may provide a less penalized occurrence of an existing slot.
-    pub fn minimize_slot_window(&mut self, slot: u32, window: u8) {
-        self.windows[slot as usize] = self.windows[slot as usize].min(window);
-    }
-
     /// Write segment format `version` — 2, or 3 for 8-byte keys — instead of the codec's
     /// [default](default_format_version).
     pub fn set_format_version(&mut self, version: u32) -> io::Result<()> {

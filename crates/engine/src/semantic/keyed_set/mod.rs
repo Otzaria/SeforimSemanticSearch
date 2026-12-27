@@ -21,6 +21,7 @@
 //! | [`install_retrain`] | a server's retrain release and the catalog | a new generation, every index relisted |
 //! | [`info`] | the directory | nothing |
 //! | [`scrub`] | the directory | marks a damaged index |
+//! | [`retire_previous`] | the directory | drops `PREVIOUS`, and its garbage with it |
 
 mod compact;
 mod install;
@@ -47,6 +48,7 @@ use crate::semantic::segment_set::files::{
     self, corrupted, generation_path, read_pointer, Pointer, PointerFault, SetLock, CURRENT,
     PREVIOUS, SEGMENTS_DIR, SET_FILE,
 };
+use crate::semantic::segment_set::install::{reached, Step};
 use crate::semantic::segment_set::{
     collect_garbage_of, recover_with, CompactionPolicy, OpenedGeneration, SegmentInfo, SetInfo,
 };
@@ -346,7 +348,7 @@ pub(crate) fn recover(dir: &Path) -> Result<(), ArtifactError> {
 }
 
 pub(crate) fn collect_garbage(dir: &Path) {
-    collect_garbage_of(dir, &segment_ids, |_| 0);
+    collect_garbage_of(dir, &segment_ids);
 }
 
 /// Whether the set at `dir` is a keyed set: what `CURRENT` — or `PREVIOUS` — names declares
@@ -1390,68 +1392,76 @@ impl Drop for Partials {
 /// Read every byte of every index of the live generation against the SHA-256 its
 /// generation names. An index that fails is condemned by a verdict
 /// (`segments/<id>.corrupt`), so every later open passes its generation over, and the scrub
-/// returns [`VectorStoreError::Corrupted`].
+/// returns [`VectorStoreError::Corrupted`]. Bytes an install replaced between the read and the
+/// verdict are not condemned: the verdict is withdrawn and the report says
+/// [`superseded`](crate::semantic::segment_set::ScrubReport::superseded).
 pub fn scrub(
     dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<crate::semantic::segment_set::ScrubReport, SemanticSearchError> {
     let started = std::time::Instant::now();
-    let set = KeyedSet::open(dir)?;
+    // Not kept open: on Windows a mapped index could not be replaced while it is read here.
+    let (generation, segments) = {
+        let set = KeyedSet::open(dir)?;
+        (set.generation(), set.document.segments.clone())
+    };
+    let report = |bytes_checked, superseded| crate::semantic::segment_set::ScrubReport {
+        generation,
+        segments: segments.len() as u32,
+        bytes_checked,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        superseded,
+    };
     let mut bytes = 0u64;
-    for entry in &set.document.segments {
+    for entry in &segments {
         for file in std::iter::once(&entry.index).chain(entry.rotation.as_ref()) {
             let path = dir.join(&file.file);
             let sha256 = files::hash_file(&path, cancel)?;
             bytes += file.size;
             if sha256 != file.sha256 {
-                files::damage_found();
                 let reason = format!(
                     "{} holds SHA-256 {sha256}, and its generation names {}",
                     path.display(),
                     file.sha256
                 );
-                let verdict = files::Verdict {
-                    sha256: sha256.clone(),
-                    reason: reason.clone(),
-                };
-                let verdict_path = files::verdict_path(dir, &entry.id);
-                let json = serde_json::to_vec(&verdict).expect("a verdict serializes");
-                files::write_atomically(&verdict_path, &json).map_err(files::io_error(format!(
-                    "writing {}",
-                    verdict_path.display()
-                )))?;
+                reached(Step::DamageRead)?;
+                files::condemn(dir, &entry.id, &sha256, &reason)?;
+                // An install after this look settles the verdict itself.
+                if files::hash_file(&path, cancel).is_ok_and(|now| now != sha256) {
+                    let index = files::hash_file(&dir.join(&entry.index.file), cancel)?;
+                    install::settle(dir, &entry.id, &index)?;
+                    return Ok(report(bytes, true));
+                }
                 log::error!("Scrub of {}: {reason}", dir.display());
                 return Err(corrupted(reason).into());
             }
         }
     }
-    Ok(crate::semantic::segment_set::ScrubReport {
-        generation: set.generation(),
-        segments: set.segments.len() as u32,
-        bytes_checked: bytes,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        superseded: false,
-    })
+    Ok(report(bytes, false))
 }
 
-/// [`retire_previous`](crate::semantic::segment_set::retire_previous) for a keyed set: drop
-/// `PREVIOUS` once `CURRENT`'s generation opens, if it is still the one `opened` names.
+/// Give up the fallback: drop `PREVIOUS`, and what only it kept, once `CURRENT`'s generation
+/// opens, if it is still the one `opened` names. A crash leaves `CURRENT` as it was, and what
+/// was not collected yet to the next open. A reader of the dropped generation keeps answering
+/// from what it mapped.
 pub fn retire_previous(
     dir: &Path,
     opened: Option<&OpenedGeneration>,
     cancel: &CancellationToken,
 ) -> Result<crate::semantic::segment_set::RetireReport, SemanticSearchError> {
     cancel.checkpoint()?;
+    let no_set = || ArtifactError::MetadataUnusable {
+        path: dir.join(CURRENT).display().to_string(),
+        reason: "no vector set is installed here".to_string(),
+    };
+    // Taking the lock makes the folder.
+    if !dir.is_dir() {
+        return Err(no_set().into());
+    }
     let _lock = SetLock::take(dir)?;
     let current = match read_pointer(dir, CURRENT) {
         Ok(Some(pointer)) => pointer,
-        Ok(None) => {
-            return Err(ArtifactError::MetadataUnusable {
-                path: dir.join(CURRENT).display().to_string(),
-                reason: "no vector set is installed here".to_string(),
-            }
-            .into())
-        }
+        Ok(None) => return Err(no_set().into()),
         Err(fault) => return Err(no_pointer(dir, fault)),
     };
     let previous = read_pointer(dir, PREVIOUS);
@@ -1459,7 +1469,6 @@ pub fn retire_previous(
         generation: current.generation,
         retired,
         retired_generation,
-        bytes_freed: 0,
     };
     if opened.is_some_and(|opened| !opened.names(&current)) || matches!(previous, Ok(None)) {
         return Ok(report(false, None));
@@ -1470,6 +1479,7 @@ pub fn retire_previous(
         "removing {}",
         dir.join(PREVIOUS).display()
     )))?;
+    reached(Step::PreviousRetired)?;
     collect_garbage(dir);
     Ok(report(true, retired_generation))
 }

@@ -21,9 +21,9 @@ vectors (S3).
 ## What is tangled today (from the code)
 
 - **Hit to line.** A scan returns a key and records `(book, hint)`: where the text was when the
-  vectors were built. The engine asks its host to turn them into live lines through two ports,
-  `CandidateResolver` and `LiveKeySource` (`crates/engine/src/semantic/resolve.rs`). Today
-  the Tantivy plugin implements them (`semantic_resolver.rs`, 4,814 lines; `semantic_moves.rs`)
+  vectors were built. The engine asks its host to turn them into live lines through a port,
+  `CandidateResolver` (`crates/engine/src/semantic/resolve.rs`). Today
+  the Tantivy plugin implements it (`semantic_resolver.rs`, 4,814 lines; `semantic_moves.rs`)
   over a FAST column `chunkKey` (a line's first-window key, 64 bits) that **every** lexical
   indexing computes and stores. No lexical query reads that column.
 - **Server build.** The vector plan is read from the Tantivy release index
@@ -301,6 +301,17 @@ order, codes in list order.
   hybrid request's `foundational_books` (an Otzaria feature, empty by default) gives their lines
   the `/base` facet, for the foundational bonus, and turns the foundational-books query's facet
   into those books; with none, that query does not run.
+- **Text keys, an option.** A host that keys its own lines by their texts gives
+  `hybrid_search_pooled` the keys of the semantic lines too (`TextKeys`): called once, with the
+  lines about to be fused, after the scan is in the pool, so a host that must read their texts
+  first asks again without another scan. The pool gives such a page only what a scan for that page
+  finds, so only its lines are keyed however deep the pool is; lines rank fusion leaves out are not
+  asked for. Without it a line the semantic side found is keyed by its
+  window-0 key, and two short lines of one text stay apart when their neighbours differ.
+- **Bonus books, an option.** A hybrid request's `ranking_books` names the books whose lines,
+  whichever side found them, get the small metadata bonuses (primary source 0.03, era 0.02,
+  category 0.02) in a ranking with `metadata_ranking_enabled` (`Best`) that is not RRF. Empty by
+  default; the engine reads nothing from a book's key or name.
 - **The host's resolver, an option** (`Engine::set_resolver`, or one search's hook through
   `hybrid_search_with_resolver`; off by default): the host wraps the key file's resolver, for
   example to move each line to where it is in the host's library now, before fusion. Rarely

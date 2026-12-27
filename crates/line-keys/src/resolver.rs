@@ -6,7 +6,7 @@
 //! ([`KeyDirectory::aliases_of`]), in the books a filter admits — a line of each book first,
 //! then the books' other lines, while [`MAX_LINES_PER_HIT`] lasts. Then today's finish:
 //! aliases beside their owners left out, lines ordered by occurrence-adjusted score, a line
-//! two hits share kept once for the better.
+//! two hits share kept for the first, and again for the later one when it scores better there.
 //!
 //! What the file does not know is the host's: a [`ResolvedLine`] names its line by
 //! `file_path = "id:<book.id>"` and `segment = lineIndex`; `line_id` is
@@ -26,7 +26,8 @@ use otzaria_semantic_search::semantic::resolve::{
     BookSet, CandidateResolver, ResolveError, ResolvedLine, VectorHit, MAX_RECORDS_PER_HIT,
 };
 use otzaria_semantic_search::semantic::types::SearchFilters;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The most lines one hit resolves to, as today.
@@ -166,9 +167,26 @@ impl KeyFileResolver {
                 }
         };
         drop_listed_owners_aliases(&mut lines);
+        // Again only for a better score, so the first hits' lines are the same however many
+        // hits follow them.
+        let mut best: HashMap<(String, u64), f32> = HashMap::new();
+        lines.retain(|line| {
+            let score = score(line);
+            match best.entry((line.file_path.clone(), line.line_id)) {
+                Entry::Vacant(entry) => {
+                    entry.insert(score);
+                    true
+                }
+                Entry::Occupied(mut entry) => {
+                    let better = score.total_cmp(entry.get()).is_gt();
+                    if better {
+                        entry.insert(score);
+                    }
+                    better
+                }
+            }
+        });
         lines.sort_by(|a, b| score(b).total_cmp(&score(a)));
-        let mut seen = HashSet::new();
-        lines.retain(|line| seen.insert((line.file_path.clone(), line.line_id)));
         lines
     }
 }

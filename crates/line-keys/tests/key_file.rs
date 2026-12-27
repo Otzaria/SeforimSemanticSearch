@@ -461,19 +461,18 @@ fn repeats_aliases_and_dedupe_follow_todays_rules() {
         ]
     );
 
-    // A line two hits resolve to stands once, for the better score.
-    let lines = r
-        .resolve(&[hit(5, 0.5), hit(5, 0.7)], None, &cancel)
-        .unwrap();
-    let first = lines.iter().find(|l| l.segment == 0).unwrap();
-    assert_eq!(first.hit, 1);
-    assert_eq!(
-        lines
+    // A line two hits resolve to stands for the first, and for the later one only when it
+    // scores better there; the better is first.
+    let of = |hits: &[VectorHit]| -> Vec<u32> {
+        r.resolve(hits, None, &cancel)
+            .unwrap()
             .iter()
             .filter(|l| l.segment == 0 && l.file_path == "id:1")
-            .count(),
-        1
-    );
+            .map(|l| l.hit)
+            .collect()
+    };
+    assert_eq!(of(&[hit(5, 0.7), hit(5, 0.5)]), [0]);
+    assert_eq!(of(&[hit(5, 0.5), hit(5, 0.7)]), [1, 0]);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Segment sets end to end: install, apply, crash, recover, collect, compact, scrub.
+//! Segment sets end to end: install, apply, crash, recover, collect.
 
 use super::install::{Step, CRASH_AT};
 use super::*;
@@ -6,7 +6,7 @@ use crate::semantic::chunk_key::ChunkKey;
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::scan::ScanRequest;
 use crate::semantic::oxv::testing::{key, spec, write_segment, Random, TempDir, TestBook};
-use crate::semantic::resolve::{BookSet, LiveKeySource, ResolveError, SlotRef};
+use crate::semantic::resolve::{BookSet, SlotRef};
 use crate::semantic::versioning::{
     hex, test_identity, test_provenance, ModelPackage, StoreIdentity,
 };
@@ -761,37 +761,6 @@ fn a_cancelled_install_leaves_the_set_as_it_was() {
 }
 
 #[test]
-fn a_scrub_marks_a_damaged_segment_and_every_open_after_refuses_it() {
-    let work = TempDir::new("set_scrub");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    let report = scrub(&dir, &CancellationToken::new()).unwrap();
-    assert_eq!((report.generation, report.segments), (1, 1));
-    assert!(report.bytes_checked > 0);
-
-    let id = info(&dir).unwrap().unwrap().segments[0].id.clone();
-    let segment = dir.join(format!("segments/{id}.oxv"));
-    let mut bytes = std::fs::read(&segment).unwrap();
-    let last = bytes.len() - 1;
-    bytes[last] ^= 1;
-    std::fs::write(&segment, bytes).unwrap();
-
-    assert!(matches!(
-        scrub(&dir, &CancellationToken::new()),
-        Err(SemanticSearchError::VectorStore(
-            VectorStoreError::Corrupted { .. }
-        ))
-    ));
-    assert!(dir.join(format!("segments/{id}.corrupt")).exists());
-    match SegmentSet::open(&dir) {
-        Err(SemanticSearchError::VectorStore(VectorStoreError::Corrupted { reason })) => {
-            assert!(reason.contains("scrub"), "{reason}")
-        }
-        other => panic!("a scrubbed-out segment must not open, got {other:?}"),
-    }
-}
-
-#[test]
 fn nothing_installed_is_missing_and_a_v1_artifact_is_another_store() {
     let work = TempDir::new("set_missing");
     let dir = work.join("vectors");
@@ -818,206 +787,6 @@ fn nothing_installed_is_missing_and_a_v1_artifact_is_another_store() {
             other => panic!("a v1 artifact must be refused by its store, got {other:?}"),
         }
     }
-}
-
-/// What compaction must preserve: every live key with its score, and every live record.
-#[test]
-fn compaction_merges_a_set_into_one_segment_that_answers_alike() {
-    let work = TempDir::new("set_compact");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    install(&dir, &release(&work, &v30(), Some(&v29()))).unwrap();
-    let before = {
-        let set = SegmentSet::open(&dir).unwrap();
-        (everything(&set, 4), everything(&set, 5), set.info().clone())
-    };
-
-    let not_needed = compact(
-        &dir,
-        &CompactionPolicy {
-            max_dead_ratio: 0.5,
-            max_delta_ratio: 10.0,
-            ..CompactionPolicy::default()
-        },
-        None,
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert!(!not_needed.compacted);
-
-    let report = compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        None,
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert!(report.compacted);
-    assert_eq!(
-        report.slots_before,
-        before.2.slots_live + before.2.slots_dead
-    );
-    assert_eq!(report.slots_after, before.2.slots_live);
-    let set = SegmentSet::open(&dir).unwrap();
-    assert_eq!(set.info().segments.len(), 1);
-    assert_eq!(set.info().segments[0].kind, PackageKind::Compacted);
-    assert_eq!((set.info().library_version, set.info().slots_dead), (30, 0));
-    assert_eq!(everything(&set, 4), before.0);
-    assert_eq!(everything(&set, 5), before.1);
-}
-
-/// Compacting a base and its delta writes the segment a base of the newer library would
-/// be: the same slots, keys, hints, records and vector bytes.
-#[test]
-fn compacting_base_and_delta_gives_the_base_of_the_newer_library() {
-    let work = TempDir::new("set_equivalence");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    install(&dir, &release(&work, &v30(), Some(&v29()))).unwrap();
-    // The delta keeps key 4's base record at hint 3 as well as its new one at 4: one record
-    // per book and key keeps the newest segment's, which is the newer library's own.
-    let live = Fixed {
-        version: 30,
-        books: v30()
-            .books
-            .iter()
-            .map(|(book, lines)| {
-                (
-                    book.clone(),
-                    lines
-                        .iter()
-                        .map(|(hint, k)| (*hint, key(*k).column_value()))
-                        .collect(),
-                )
-            })
-            .collect(),
-    };
-    compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&live),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let compacted = SegmentSet::open(&dir).unwrap();
-
-    let direct_dir = work.join("direct");
-    install(&direct_dir, &release(&work, &v30(), None)).unwrap();
-    let direct = SegmentSet::open(&direct_dir).unwrap();
-
-    let (a, b) = (&compacted.segments()[0], &direct.segments()[0]);
-    assert_eq!(a.slot_count(), b.slot_count());
-    assert_eq!(a.counts(), b.counts());
-    for slot in 0..a.slot_count() {
-        assert_eq!(a.key(slot), b.key(slot), "slot {slot}");
-        assert_eq!(a.hint(slot), b.hint(slot), "slot {slot}");
-        assert_eq!(a.vector(slot), b.vector(slot), "slot {slot}");
-    }
-    for extra in 0..a.extra_count() {
-        assert_eq!(a.extra(extra), b.extra(extra));
-    }
-    let names = |set: &SegmentSet| -> Vec<String> {
-        set.segments()[0]
-            .books()
-            .iter()
-            .map(|book| book.name.to_string())
-            .collect()
-    };
-    assert_eq!(names(&compacted), names(&direct));
-}
-
-/// A key index of a fixed library, for compaction to re-anchor against.
-struct Fixed {
-    version: u32,
-    books: BTreeMap<String, Vec<(u32, u64)>>,
-}
-
-impl LiveKeySource for Fixed {
-    fn library_version(&self) -> u32 {
-        self.version
-    }
-
-    fn book_keys(&self, book: &str, out: &mut Vec<(u32, u64)>) -> Result<bool, ResolveError> {
-        match self.books.get(book) {
-            Some(lines) => {
-                out.extend_from_slice(lines);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-}
-
-#[test]
-fn compaction_re_anchors_records_on_the_live_index() {
-    let work = TempDir::new("set_refresh");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    // The live index at the set's version: in id:1 key 2 moved from line 1 to line 6 and key
-    // 3 is gone; id:2 is not in the index at all; id:3 is as it was.
-    let live = Fixed {
-        version: 29,
-        books: BTreeMap::from([
-            (
-                "id:1".to_string(),
-                vec![
-                    (0, key(1).column_value()),
-                    (6, key(2).column_value()),
-                    (7, 0),
-                ],
-            ),
-            (
-                "id:3".to_string(),
-                vec![(0, key(6).column_value()), (1, key(7).column_value())],
-            ),
-        ]),
-    };
-    let report = compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&live),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!((report.records_pruned, report.hints_refreshed), (1, 1));
-    let set = SegmentSet::open(&dir).unwrap();
-    let hits = everything(&set, 6);
-    assert!(
-        !hits.contains_key(&key(3)),
-        "its only record was pruned, so its vector went"
-    );
-    assert_eq!(
-        hits[&key(2)].1,
-        BTreeSet::from([("id:1".to_string(), 6), ("id:2".to_string(), 1)]),
-        "re-anchored in id:1, kept as it was in id:2, which the index does not hold"
-    );
-    drop(set);
-
-    // Against an index of another version, nothing is re-anchored.
-    let other = Fixed {
-        version: 30,
-        books: BTreeMap::new(),
-    };
-    let report = compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&other),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!((report.records_pruned, report.hints_refreshed), (0, 0));
 }
 
 #[test]
@@ -1511,72 +1280,50 @@ fn a_new_generation_is_numbered_past_every_generation_on_disk() {
 /// opens.
 #[test]
 fn work_on_a_fallback_never_reuses_the_generation_current_names() {
-    for compaction in [false, true] {
-        let work = TempDir::new("set_fallback_work");
-        let dir = work.join("vectors");
-        install(&dir, &release(&work, &v29(), None)).unwrap();
-        let delta = release(&work, &v30(), Some(&v29()));
-        install(&dir, &delta).unwrap();
-        let named = dir.join(files::generation_dir(2));
-        let del = std::fs::read_dir(&named)
-            .unwrap()
-            .flatten()
-            .find(|entry| entry.file_name().to_string_lossy().ends_with(".del"))
-            .unwrap()
-            .path();
-        let mut bytes = std::fs::read(&del).unwrap();
-        bytes[20] ^= 1;
-        std::fs::write(&del, bytes).unwrap();
-        let fallback = SegmentSet::open(&dir).unwrap();
-        assert!(fallback.info().recovered_from_previous);
-        assert_eq!(fallback.generation(), 1);
-        drop(fallback);
-        let current_names: BTreeMap<String, Vec<u8>> = on_disk(&dir)
-            .into_iter()
-            .filter(|(file, _)| file.starts_with("gen-000002/"))
-            .collect();
+    let work = TempDir::new("set_fallback_work");
+    let dir = work.join("vectors");
+    install(&dir, &release(&work, &v29(), None)).unwrap();
+    let delta = release(&work, &v30(), Some(&v29()));
+    install(&dir, &delta).unwrap();
+    let named = dir.join(files::generation_dir(2));
+    let del = std::fs::read_dir(&named)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().ends_with(".del"))
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&del).unwrap();
+    bytes[20] ^= 1;
+    std::fs::write(&del, bytes).unwrap();
+    let fallback = SegmentSet::open(&dir).unwrap();
+    assert!(fallback.info().recovered_from_previous);
+    assert_eq!(fallback.generation(), 1);
+    drop(fallback);
+    let current_names: BTreeMap<String, Vec<u8>> = on_disk(&dir)
+        .into_iter()
+        .filter(|(file, _)| file.starts_with("gen-000002/"))
+        .collect();
 
-        let work_once = || {
-            if compaction {
-                compact(
-                    &dir,
-                    &CompactionPolicy {
-                        force: true,
-                        ..CompactionPolicy::default()
-                    },
-                    None,
-                    &CancellationToken::new(),
-                )
-                .map(|report| report.generation)
-            } else {
-                install(&dir, &delta).map(|report| report.generation)
-            }
-        };
+    let work_once = || install(&dir, &delta).map(|report| report.generation);
 
-        // Cut off once its generation is written: what CURRENT names is untouched.
-        CRASH_AT.with(|crash| crash.set(Some(Step::GenerationWritten)));
-        let crashed = work_once();
-        CRASH_AT.with(|crash| crash.set(None));
-        assert!(crashed.is_err(), "compaction {compaction}: {crashed:?}");
-        let after = on_disk(&dir);
-        for (file, bytes) in &current_names {
-            assert_eq!(
-                after.get(file),
-                Some(bytes),
-                "compaction {compaction}: {file}"
-            );
-        }
-        assert_eq!(SegmentSet::open(&dir).unwrap().generation(), 1);
-
-        // And done: past it, with PREVIOUS still on the generation it was built from — v29,
-        // which a compaction merges as it is and the delta takes to v30.
-        assert_eq!(work_once().unwrap(), 3, "compaction {compaction}");
-        assert_eq!(previous_generation(&dir), 1, "compaction {compaction}");
-        let set = SegmentSet::open(&dir).unwrap();
-        let version = if compaction { 29 } else { 30 };
-        assert_eq!((set.generation(), set.info().library_version), (3, version));
-        assert!(!set.info().recovered_from_previous);
+    // Cut off once its generation is written: what CURRENT names is untouched.
+    CRASH_AT.with(|crash| crash.set(Some(Step::GenerationWritten)));
+    let crashed = work_once();
+    CRASH_AT.with(|crash| crash.set(None));
+    assert!(crashed.is_err(), "{crashed:?}");
+    let after = on_disk(&dir);
+    for (file, bytes) in &current_names {
+        assert_eq!(after.get(file), Some(bytes), "{file}");
     }
+    assert_eq!(SegmentSet::open(&dir).unwrap().generation(), 1);
+
+    // And done: past it, with PREVIOUS still on the generation it was built from — v29,
+    // which the delta takes to v30.
+    assert_eq!(work_once().unwrap(), 3);
+    assert_eq!(previous_generation(&dir), 1);
+    let set = SegmentSet::open(&dir).unwrap();
+    assert_eq!((set.generation(), set.info().library_version), (3, 30));
+    assert!(!set.info().recovered_from_previous);
 }
 
 /// With `CURRENT` unreadable the set is `PREVIOUS`'s generation, to `open` and to `info`
@@ -1670,8 +1417,8 @@ fn assert_published_in_order(steps: &[files::Durable], dir: &Path, what: &str) {
 }
 
 /// Every publish writes, flushes the file, renames it into place and flushes the directory,
-/// and only then flips the pointer that names it: a base copied in, a delta taken from
-/// `incoming/` — a file the set did not write, so not yet flushed — and a compaction.
+/// and only then flips the pointer that names it: a base copied in, and a delta taken from
+/// `incoming/` — a file the set did not write, so not yet flushed.
 #[test]
 fn every_publish_is_flushed_before_the_flip_that_names_it() {
     let work = TempDir::new("set_durable");
@@ -1694,20 +1441,6 @@ fn every_publish_is_flushed_before_the_flip_that_names_it() {
         install(&dir, &(incoming, json)).unwrap();
     });
     assert_published_in_order(&steps, &dir, "a delta, taken from incoming/");
-
-    let steps = journal_of(|| {
-        compact(
-            &dir,
-            &CompactionPolicy {
-                force: true,
-                ..CompactionPolicy::default()
-            },
-            None,
-            &CancellationToken::new(),
-        )
-        .unwrap();
-    });
-    assert_published_in_order(&steps, &dir, "a compaction");
 }
 
 fn damage_last_byte(path: &Path) -> Vec<u8> {
@@ -1716,6 +1449,12 @@ fn damage_last_byte(path: &Path) -> Vec<u8> {
     bytes[last] ^= 1;
     std::fs::write(path, &bytes).unwrap();
     bytes
+}
+
+/// Condemn segment `id` as a scrub does: a verdict on the bytes its file holds.
+fn condemn(dir: &Path, id: &str) {
+    let held = std::fs::read(dir.join(files::segment_file(id))).unwrap();
+    files::condemn(dir, id, &files::sha256_hex(&held), "a scrub's verdict").unwrap();
 }
 
 fn is_corrupt<T>(result: Result<T, SemanticSearchError>) -> bool {
@@ -1727,10 +1466,9 @@ fn is_corrupt<T>(result: Result<T, SemanticSearchError>) -> bool {
     )
 }
 
-/// The review's sequence: a scrub condemns a damaged segment, and installing the release
+/// A scrub condemns a damaged segment, and installing the release
 /// again — the repair the verdict asks for — succeeded while the verdict, written for the old
-/// bytes, stayed and refused the new ones. Open, info and scrub agree before the repair and
-/// after it.
+/// bytes, stayed and refused the new ones. Open and info agree before the repair and after it.
 #[test]
 fn a_reinstall_clears_the_verdict_on_the_bytes_it_replaced() {
     let work = TempDir::new("set_verdict");
@@ -1740,7 +1478,7 @@ fn a_reinstall_clears_the_verdict_on_the_bytes_it_replaced() {
     let id = info(&dir).unwrap().unwrap().segments[0].id.clone();
     let segment = dir.join(format!("segments/{id}.oxv"));
     let damaged = damage_last_byte(&segment);
-    assert!(is_corrupt(scrub(&dir, &CancellationToken::new())));
+    condemn(&dir, &id);
 
     // The verdict names the bytes it condemned.
     let marker = dir.join(format!("segments/{id}.corrupt"));
@@ -1748,10 +1486,9 @@ fn a_reinstall_clears_the_verdict_on_the_bytes_it_replaced() {
         serde_json::from_slice(&std::fs::read(&marker).unwrap()).expect("a verdict is JSON");
     assert_eq!(verdict["sha256"], files::sha256_hex(&damaged));
 
-    // Nothing opens, and open, info and scrub all say so.
+    // Nothing opens, and open and info both say so.
     assert!(is_corrupt(SegmentSet::open(&dir)));
     assert!(is_corrupt(info(&dir)));
-    assert!(is_corrupt(scrub(&dir, &CancellationToken::new())));
 
     // The repair: the same release again.
     install(&dir, &base).unwrap();
@@ -1768,17 +1505,12 @@ fn a_reinstall_clears_the_verdict_on_the_bytes_it_replaced() {
     let described = info(&dir).unwrap().unwrap();
     assert_eq!(described.generation, generation);
     assert!(!described.recovered_from_previous);
-    assert_eq!(
-        scrub(&dir, &CancellationToken::new()).unwrap().generation,
-        generation
-    );
 }
 
 /// A verdict on a delta condemns the generation that holds it, and every reader falls back
-/// alike: open and info to `PREVIOUS`'s generation, and a scrub checks that one. The delta
-/// installed again clears it.
+/// alike, to `PREVIOUS`'s generation. The delta installed again clears it.
 #[test]
-fn a_condemned_generation_falls_back_alike_for_open_info_and_scrub() {
+fn a_condemned_generation_falls_back_alike_for_open_and_info() {
     let work = TempDir::new("set_verdict_fallback");
     let dir = work.join("vectors");
     install(&dir, &release(&work, &v29(), None)).unwrap();
@@ -1786,7 +1518,7 @@ fn a_condemned_generation_falls_back_alike_for_open_info_and_scrub() {
     install(&dir, &delta).unwrap();
     let id = info(&dir).unwrap().unwrap().segments[1].id.clone();
     damage_last_byte(&dir.join(format!("segments/{id}.oxv")));
-    assert!(is_corrupt(scrub(&dir, &CancellationToken::new())));
+    condemn(&dir, &id);
     assert!(dir.join(format!("segments/{id}.corrupt")).exists());
 
     let set = SegmentSet::open(&dir).unwrap();
@@ -1798,10 +1530,6 @@ fn a_condemned_generation_falls_back_alike_for_open_info_and_scrub() {
         (described.generation, described.recovered_from_previous),
         (1, true)
     );
-    assert_eq!(
-        scrub(&dir, &CancellationToken::new()).unwrap().generation,
-        1
-    );
 
     // The set stands at v29 for every reader, and the delta applies there again.
     let report = install(&dir, &delta).unwrap();
@@ -1809,19 +1537,13 @@ fn a_condemned_generation_falls_back_alike_for_open_info_and_scrub() {
     assert!(!dir.join(format!("segments/{id}.corrupt")).exists());
     assert_eq!(SegmentSet::open(&dir).unwrap().generation(), 3);
     assert_eq!(info(&dir).unwrap().unwrap().generation, 3);
-    assert_eq!(
-        scrub(&dir, &CancellationToken::new()).unwrap().generation,
-        3
-    );
 }
 
-/// A scrub that read a damaged file while an install replaced it would leave a verdict on
-/// bytes the file no longer holds; it withdraws it, so the install's bytes are never
-/// condemned. One on the bytes the file holds stands — damaged bytes, which no generation
-/// names — and so does a marker that names no bytes, as every marker before verdicts did. One
-/// on exactly the bytes the generation names condemns nothing: those are the bytes it serves.
+/// A verdict on damaged bytes, which no generation names, keeps the set shut, and so does a
+/// marker that names no bytes, as every marker before verdicts did. One on exactly the bytes
+/// the generation names condemns nothing: those are the bytes it serves.
 #[test]
-fn a_verdict_stands_only_on_the_bytes_the_file_holds() {
+fn a_verdict_shuts_only_the_generations_that_name_other_bytes() {
     let work = TempDir::new("set_verdict_race");
     let dir = work.join("vectors");
     let base = release(&work, &v29(), None);
@@ -1830,39 +1552,14 @@ fn a_verdict_stands_only_on_the_bytes_the_file_holds() {
     let file = dir.join(format!("segments/{id}.oxv"));
     let marker = dir.join(format!("segments/{id}.corrupt"));
 
-    assert!(!files::condemn(
-        &dir,
-        &id,
-        &"0".repeat(64),
-        "a block failed",
-        &CancellationToken::new()
-    )
-    .unwrap());
-    assert!(!marker.exists());
-    SegmentSet::open(&dir).unwrap();
-
     let sound = std::fs::read(&file).unwrap();
-    let damaged = damage_last_byte(&file);
-    assert!(files::condemn(
-        &dir,
-        &id,
-        &files::sha256_hex(&damaged),
-        "a block failed",
-        &CancellationToken::new()
-    )
-    .unwrap());
+    damage_last_byte(&file);
+    condemn(&dir, &id);
     assert!(is_corrupt(SegmentSet::open(&dir)));
     assert!(is_corrupt(info(&dir)));
 
     std::fs::write(&file, &sound).unwrap();
-    assert!(files::condemn(
-        &dir,
-        &id,
-        &files::sha256_hex(&sound),
-        "a block failed",
-        &CancellationToken::new()
-    )
-    .unwrap());
+    condemn(&dir, &id);
     SegmentSet::open(&dir).unwrap();
 
     std::fs::write(&marker, b"a block failed").unwrap();
@@ -1871,73 +1568,6 @@ fn a_verdict_stands_only_on_the_bytes_the_file_holds() {
     install(&dir, &base).unwrap();
     assert!(!marker.exists());
     SegmentSet::open(&dir).unwrap();
-}
-
-/// v29's live index with key 2 of id:1 at `line` instead of line 1.
-fn v29_with_key_2_at(line: u32) -> Fixed {
-    let mut books: BTreeMap<String, Vec<(u32, u64)>> = v29()
-        .books
-        .iter()
-        .map(|(book, lines)| {
-            (
-                book.clone(),
-                lines
-                    .iter()
-                    .map(|(hint, k)| (*hint, key(*k).column_value()))
-                    .collect(),
-            )
-        })
-        .collect();
-    for (ordinal, value) in books.get_mut("id:1").unwrap() {
-        if *value == key(2).column_value() {
-            *ordinal = line;
-        }
-    }
-    Fixed { version: 29, books }
-}
-
-/// The review's sequence: two compactions that re-anchor key 2 differently are two
-/// different segments. With an id over the keys alone they shared one file name, the second
-/// replaced the first's file, and falling back to `PREVIOUS` served the second's records.
-#[test]
-fn two_compactions_that_differ_are_two_segments_and_previous_keeps_its_own() {
-    let work = TempDir::new("set_compaction_ids");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    let force = CompactionPolicy {
-        force: true,
-        ..CompactionPolicy::default()
-    };
-    compact(
-        &dir,
-        &force,
-        Some(&v29_with_key_2_at(6)),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let first = info(&dir).unwrap().unwrap().segments[0].clone();
-    compact(
-        &dir,
-        &force,
-        Some(&v29_with_key_2_at(8)),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let second = info(&dir).unwrap().unwrap().segments[0].clone();
-    assert_ne!(first.sha256, second.sha256);
-    assert_ne!(first.id, second.id, "a segment id names its whole content");
-
-    // PREVIOUS's segment is still the file it names, byte for byte, and answers as it did.
-    let held = std::fs::read(dir.join(format!("segments/{}.oxv", first.id))).unwrap();
-    assert_eq!(files::sha256_hex(&held), first.sha256);
-    break_current(&dir, Broken::Garbage);
-    let fallback = SegmentSet::open(&dir).unwrap();
-    assert_eq!(fallback.generation(), 2);
-    let records = &everything(&fallback, 4)[&key(2)].1;
-    assert!(
-        records.contains(&("id:1".to_string(), 6)),
-        "the first compaction's records: {records:?}"
-    );
 }
 
 /// The release `library` is, published again: embedded anew, so the same keys in the same
@@ -2025,7 +1655,7 @@ fn a_damaged_base_is_repaired_by_its_version_published_again() {
         let file = dir.join(format!("segments/{id}.oxv"));
         damage_last_byte(&file);
         if scrubbed {
-            assert!(is_corrupt(scrub(&dir, &CancellationToken::new())));
+            condemn(&dir, &id);
             assert!(is_corrupt(SegmentSet::open(&dir)));
         }
 
@@ -2043,10 +1673,6 @@ fn a_damaged_base_is_repaired_by_its_version_published_again() {
         assert!(!set.info().recovered_from_previous);
         drop(set);
         assert_eq!(info(&dir).unwrap().unwrap().generation, 3);
-        assert_eq!(
-            scrub(&dir, &CancellationToken::new()).unwrap().generation,
-            3
-        );
 
         // PREVIOUS names the base's old bytes: it does not open on the new ones.
         assert_eq!(previous_generation(&dir), 2, "scrubbed {scrubbed}");
@@ -2094,48 +1720,6 @@ fn a_republished_delta_applies_to_a_fallback() {
         files::sha256_hex(&std::fs::read(dir.join(format!("segments/{}.oxv", delta.id))).unwrap()),
         manifest_of(&again).segment.sha256
     );
-}
-
-/// Compacting a set that is one compacted segment already writes that segment again: the
-/// same bytes, so the same id — and the file in place, mapped by a reader, is kept rather
-/// than replaced.
-#[test]
-fn compacting_again_keeps_the_segment_file_in_place() {
-    let work = TempDir::new("set_compact_again");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    let force = CompactionPolicy {
-        force: true,
-        ..CompactionPolicy::default()
-    };
-    compact(&dir, &force, None, &CancellationToken::new()).unwrap();
-    let compacted = info(&dir).unwrap().unwrap().segments[0].clone();
-    let file = dir.join(format!("segments/{}.oxv", compacted.id));
-    let reader = SegmentSet::open(&dir).unwrap();
-    let before = everything(&reader, 11);
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&file).unwrap());
-
-    let report = compact(&dir, &force, None, &CancellationToken::new()).unwrap();
-    assert_eq!(report.generation, 3);
-    let again = info(&dir).unwrap().unwrap().segments[0].clone();
-    assert_eq!(
-        (again.id.as_str(), again.sha256.as_str()),
-        (compacted.id.as_str(), compacted.sha256.as_str())
-    );
-    assert_eq!(
-        files::sha256_hex(&std::fs::read(&file).unwrap()),
-        compacted.sha256
-    );
-    #[cfg(unix)]
-    assert_eq!(
-        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&file).unwrap()),
-        inode,
-        "the file was kept, not replaced"
-    );
-    assert_eq!(everything(&reader, 11), before);
-    drop(reader);
-    assert_eq!(everything(&SegmentSet::open(&dir).unwrap(), 11), before);
 }
 
 /// A release manifest comes with a download, and its segment id names files — in staging/
@@ -2205,77 +1789,6 @@ fn a_generation_names_each_segment_once_and_each_file_by_its_segment() {
         set.segments(),
         &CancellationToken::new()
     )));
-}
-
-/// Compaction copies vectors byte for byte into a segment it checksums afresh: damage in a
-/// source it never read whole would be written under CRCs that agree with it, past any scrub.
-/// It reads every block of every source first, and one that fails is condemned as a scrub
-/// condemns it; nothing is written.
-#[test]
-fn compaction_verifies_what_it_copies() {
-    let work = TempDir::new("set_compact_damage");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    install(&dir, &release(&work, &v30(), Some(&v29()))).unwrap();
-    let id = info(&dir).unwrap().unwrap().segments[0].id.clone();
-    let damaged = damage_last_byte(&dir.join(format!("segments/{id}.oxv")));
-    SegmentSet::open(&dir).expect("opening reads no vector block");
-
-    let result = compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        None,
-        &CancellationToken::new(),
-    );
-    assert!(is_corrupt(result));
-    let verdict: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join(format!("segments/{id}.corrupt"))).unwrap())
-            .unwrap();
-    assert_eq!(verdict["sha256"], files::sha256_hex(&damaged));
-    assert!(!dir.join(files::generation_dir(3)).exists());
-    assert!(is_corrupt(SegmentSet::open(&dir)));
-    assert!(is_corrupt(info(&dir)));
-}
-
-/// "A record is a book and a key", and its hint the first line that holds the key: a book
-/// that holds one key twice in one segment — the format allows it — keeps the lower hint
-/// when it is compacted, whatever order its records came in.
-#[test]
-fn compaction_keeps_the_first_line_of_a_key_a_book_holds_twice() {
-    let work = TempDir::new("set_compact_twice");
-    let dir = work.join("vectors");
-    let mut book = TestBook::named("id:1");
-    book.primary = vec![(key(1), 5, vector_of(1)), (key(2), 6, vector_of(2))];
-    // Key 1 again, at a lower line of the same book.
-    book.extras = vec![(2, 0)];
-    let mut spec = spec(PackageKind::Base, 0, 29);
-    spec.identity_digest = identity().identity_digest();
-    let path = work.join("twice.oxv");
-    let written = write_segment(&path, spec, codec(), &[book], &[]);
-    let manifest = ReleaseManifest::for_segment(
-        &written,
-        &identity(),
-        codec().params_sha256(),
-        test_provenance(),
-        "2026-10-02T00:00:00Z".to_string(),
-    );
-    install(&dir, &(path, manifest.to_json())).unwrap();
-
-    compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        None,
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let hits = everything(&SegmentSet::open(&dir).unwrap(), 12);
-    assert_eq!(hits[&key(1)].1, BTreeSet::from([("id:1".to_string(), 2)]));
 }
 
 /// `PREVIOUS` without `CURRENT` is no state a flip leaves — a crash between removing a
@@ -2450,87 +1963,6 @@ fn a_pointer_naming_the_last_generation_number_blocks_no_install() {
         "a pointer whose generation does not read is no fallback"
     );
     assert_eq!(SegmentSet::open(&alone).unwrap().generation(), 2);
-}
-
-/// Run `work` with `hook` as what happens the moment a block is found to fail.
-fn on_damage<T>(hook: impl FnMut() + 'static, work: impl FnOnce() -> T) -> T {
-    files::ON_DAMAGE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    let result = work();
-    files::ON_DAMAGE.with(|slot| *slot.borrow_mut() = None);
-    result
-}
-
-/// A scrub or a compaction cancelled as it finds a block that fails returns at once and
-/// records nothing. Naming the bytes that failed reads the whole segment, twice, and the
-/// cancel stops it there — before a verdict exists, so nothing changes, as a cancel promises;
-/// the next scrub finds the damage again.
-#[test]
-fn a_scrub_or_a_compaction_cancelled_on_damage_records_nothing() {
-    for compaction in [false, true] {
-        let work = TempDir::new("set_cancel_on_damage");
-        let dir = work.join("vectors");
-        install(&dir, &release(&work, &v29(), None)).unwrap();
-        install(&dir, &release(&work, &v30(), Some(&v29()))).unwrap();
-        let id = info(&dir).unwrap().unwrap().segments[0].id.clone();
-        damage_last_byte(&dir.join(format!("segments/{id}.oxv")));
-
-        let cancel = CancellationToken::new();
-        let cancelling = cancel.clone();
-        let result = on_damage(
-            move || cancelling.cancel(),
-            || match compaction {
-                true => compact(
-                    &dir,
-                    &CompactionPolicy {
-                        force: true,
-                        ..CompactionPolicy::default()
-                    },
-                    None,
-                    &cancel,
-                )
-                .map(|_| ()),
-                false => scrub(&dir, &cancel).map(|_| ()),
-            },
-        );
-        assert!(
-            matches!(result, Err(SemanticSearchError::Cancelled)),
-            "compaction {compaction}: {result:?}"
-        );
-        assert!(
-            !dir.join(format!("segments/{id}.corrupt")).exists(),
-            "compaction {compaction}"
-        );
-        assert!(is_corrupt(scrub(&dir, &CancellationToken::new())));
-    }
-}
-
-/// An install replaces a segment while a scrub reads it: the scrub finds a block that fails
-/// in bytes the file no longer holds. It condemns nothing, and says so — a report marked
-/// `superseded` rather than a `Corrupted` that would send a host downloading for nothing.
-#[test]
-fn a_scrub_of_bytes_an_install_replaced_reports_it_superseded() {
-    let work = TempDir::new("set_scrub_superseded");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    let id = info(&dir).unwrap().unwrap().segments[0].id.clone();
-    let file = dir.join(format!("segments/{id}.oxv"));
-    let sound = std::fs::read(&file).unwrap();
-    damage_last_byte(&file);
-    // Sound bytes, put back as an install puts a segment: renamed over the file.
-    let fresh = work.join("fresh.oxv");
-    std::fs::write(&fresh, &sound).unwrap();
-    let replaced = file.clone();
-
-    let report = on_damage(
-        move || std::fs::rename(&fresh, &replaced).unwrap(),
-        || scrub(&dir, &CancellationToken::new()),
-    )
-    .unwrap_or_else(|error| panic!("the scrub read bytes no longer installed: {error}"));
-    assert!(report.superseded);
-    assert!(!dir.join(format!("segments/{id}.corrupt")).exists());
-    let again = scrub(&dir, &CancellationToken::new()).unwrap();
-    assert!(!again.superseded);
-    assert!(again.bytes_checked > 0);
 }
 
 #[test]
@@ -2800,7 +2232,7 @@ fn windows_a_segment_a_reader_maps_is_replaced_and_the_reader_keeps_its_bytes() 
     let id = info(&dir).unwrap().unwrap().segments[0].id.clone();
     let file = dir.join(format!("segments/{id}.oxv"));
     let damaged = damage_last_byte(&file);
-    assert!(is_corrupt(scrub(&dir, &CancellationToken::new())));
+    condemn(&dir, &id);
     let mapped = unsafe { memmap2::Mmap::map(&std::fs::File::open(&file).unwrap()) }.unwrap();
     let again = republished(&work, &v29(), None);
     let (download, json) = downloaded(&dir, &again, "repair.oxv");
@@ -2976,280 +2408,6 @@ fn windows_a_verdict_held_open_briefly_is_withdrawn_once_released() {
     assert!(!verdict.exists());
     assert_eq!(report.generation, 2);
     assert_eq!(SegmentSet::open(&dir).unwrap().generation(), 2);
-}
-
-/// The live index holds first windows only, so a record of a slot past one is kept as it
-/// is when compaction re-anchors, and the compacted segment keeps every slot's window.
-#[test]
-fn compaction_keeps_the_records_of_windows() {
-    let work = TempDir::new("set_windows");
-    let dir = work.join("vectors");
-    let book = |name: &str, lines: &[(u64, u32, u8)]| TestBook {
-        primary: lines
-            .iter()
-            .map(|(k, hint, _)| (key(*k), *hint, vector_of(*k)))
-            .collect(),
-        windows: lines.iter().map(|(_, _, window)| *window).collect(),
-        ..TestBook::named(name)
-    };
-    let books = [
-        book("id:1", &[(1, 0, 0), (2, 0, 1), (3, 2, 0), (9, 2, 3)]),
-        book("id:2", &[(4, 0, 0), (5, 0, 2)]),
-    ];
-    let mut spec = spec(PackageKind::Base, 0, 29);
-    spec.identity_digest = identity().identity_digest();
-    let path = work.join("base-windows.oxv");
-    let written = write_segment(&path, spec, codec(), &books, &[]);
-    let manifest = ReleaseManifest::for_segment(
-        &written,
-        &identity(),
-        codec().params_sha256(),
-        test_provenance(),
-        "2026-10-02T00:00:00Z".to_string(),
-    );
-    install(&dir, &(path, manifest.to_json())).unwrap();
-
-    // Line 2 of id:1 moved to line 4, and key 9 — its window — stays with its hint.
-    let live = Fixed {
-        version: 29,
-        books: BTreeMap::from([
-            (
-                "id:1".to_string(),
-                vec![(0, key(1).column_value()), (4, key(3).column_value())],
-            ),
-            ("id:2".to_string(), vec![(0, key(4).column_value())]),
-        ]),
-    };
-    let report = compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&live),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!((report.records_pruned, report.hints_refreshed), (0, 1));
-    let set = SegmentSet::open(&dir).unwrap();
-    let hits = everything(&set, 7);
-    for (k, records) in [
-        (1, ("id:1", 0)),
-        (2, ("id:1", 0)),
-        (3, ("id:1", 4)),
-        (9, ("id:1", 2)),
-        (4, ("id:2", 0)),
-        (5, ("id:2", 0)),
-    ] {
-        assert_eq!(
-            hits[&key(k)].1,
-            BTreeSet::from([(records.0.to_string(), records.1)]),
-            "key {k}"
-        );
-    }
-    let segment = &set.segments()[0];
-    let windows: BTreeMap<ChunkKey, u8> = (0..segment.slot_count())
-        .map(|slot| (segment.key(slot), segment.slot_window(slot)))
-        .collect();
-    assert_eq!(
-        windows,
-        BTreeMap::from([
-            (key(1), 0),
-            (key(2), 1),
-            (key(3), 0),
-            (key(9), 3),
-            (key(4), 0),
-            (key(5), 2),
-        ])
-    );
-}
-
-#[test]
-fn compaction_never_upgrades_a_legacy_key_to_a_partial_occurrence_snapshot() {
-    use crate::semantic::resolve::RecordRef;
-    let work = TempDir::new("partial_legacy_snapshot");
-    let dir = work.join("vectors");
-    let library = Library::with(29, &[("a", &[(0, 1)]), ("b", &[(0, 1)])]);
-    install(&dir, &release(&work, &library, None)).unwrap();
-    struct Partial;
-    impl LiveKeySource for Partial {
-        fn library_version(&self) -> u32 {
-            29
-        }
-        fn book_keys(&self, book: &str, out: &mut Vec<(u32, u64)>) -> Result<bool, ResolveError> {
-            if book == "b" {
-                out.push((9, key(1).column_value()));
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
-        fn resolve_record(
-            &self,
-            key: ChunkKey,
-            record: &RecordRef,
-            _cancel: &CancellationToken,
-        ) -> Result<Option<Vec<RecordRef>>, ResolveError> {
-            if record.book.as_ref() == "a" {
-                return Ok(None);
-            }
-            let mut fresh = record.clone();
-            fresh.hint = 9;
-            fresh.anchor = Some(key);
-            Ok(Some(vec![fresh]))
-        }
-    }
-    compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        Some(&Partial),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let set = SegmentSet::open(&dir).unwrap();
-    assert!(set.segments()[0].key_occurrences(key(1)).is_none());
-    let mut records = Vec::new();
-    set.book_occurrences("a", &mut records);
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].1.hint, 0);
-    set.book_occurrences("b", &mut records);
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].1.hint, 9);
-    // The snapshot's re-anchored record and the legacy one each reach their key's slot.
-    let hints = |name| -> Vec<u32> { set.book_slots(name).iter().map(|s| s.hint).collect() };
-    assert_eq!((hints("a"), hints("b")), (vec![0], vec![9]));
-}
-
-/// A live short line still needs its shared vector after the neighbour's own text
-/// disappears. Slots and cross-book extras must survive without fabricating normal
-/// occurrences, and a later normal occurrence must still give the slot its best role.
-#[test]
-fn compaction_keeps_alias_backing_slots_without_a_live_neighbour() {
-    use crate::semantic::oxv::occurrence::{Occurrence, ALIAS_WINDOW};
-    use crate::semantic::oxv::writer::SegmentBuilder;
-    for normal_survives in [false, true] {
-        let work = TempDir::new("alias_only_compaction");
-        let dir = work.join("vectors");
-        let mut identity = identity();
-        identity.store.store_format_version = 3;
-        let mut spec = spec(PackageKind::Base, 0, 29);
-        spec.identity_digest = identity.identity_digest();
-        let mut builder = SegmentBuilder::new(spec, codec());
-        builder.set_format_version(3).unwrap();
-        for (name, anchor, window) in [
-            ("a", key(7), ALIAS_WINDOW),
-            ("b", key(8), ALIAS_WINDOW),
-            ("c", key(1), 0),
-        ] {
-            if name == "a" {
-                builder.add_book(name, &[(key(1), 0)], &[], &[]).unwrap();
-            } else {
-                builder.add_book(name, &[], &[(0, 0)], &[]).unwrap();
-            }
-            let mut rows = vec![Occurrence {
-                key: key(1),
-                book: 0,
-                hint: 1,
-                anchor,
-                window,
-            }];
-            if name == "a" {
-                rows.push(Occurrence {
-                    key: key(1),
-                    book: 0,
-                    hint: 0,
-                    anchor: key(1),
-                    window: 0,
-                });
-            }
-            builder.add_occurrences(name, &rows).unwrap();
-        }
-        let path = work.join("base.oxv");
-        let mut sink = builder.write(&path).unwrap();
-        sink.push_f32(&vector_of(1)).unwrap();
-        let written = sink.finish().unwrap();
-        let manifest = ReleaseManifest::for_segment(
-            &written,
-            &identity,
-            codec().params_sha256(),
-            test_provenance(),
-            "2026-10-18T00:00:00Z".to_string(),
-        );
-        install_package(
-            &dir,
-            &InstallSource {
-                segment: &path,
-                manifest_json: &manifest.to_json(),
-            },
-            &InstallExpectation {
-                identity,
-                published_manifest_sha256: None,
-            },
-            &CancellationToken::new(),
-        )
-        .unwrap();
-        let live = Fixed {
-            version: 29,
-            books: BTreeMap::from([
-                ("a".to_string(), vec![(4, key(7).column_value())]),
-                ("b".to_string(), vec![(5, key(8).column_value())]),
-                (
-                    "c".to_string(),
-                    if normal_survives {
-                        vec![(6, key(1).column_value())]
-                    } else {
-                        vec![]
-                    },
-                ),
-            ]),
-        };
-        for _ in 0..2 {
-            let report = compact(
-                &dir,
-                &CompactionPolicy {
-                    force: true,
-                    ..CompactionPolicy::default()
-                },
-                Some(&live),
-                &CancellationToken::new(),
-            )
-            .unwrap();
-            assert_eq!(report.slots_after, 1);
-            let set = SegmentSet::open(&dir).unwrap();
-            assert_eq!(
-                set.segments()[0].slot_window(0),
-                if normal_survives { 0 } else { ALIAS_WINDOW }
-            );
-            for (name, hint, anchor) in [("a", 4, key(7)), ("b", 5, key(8))] {
-                let mut records = Vec::new();
-                set.book_occurrences(name, &mut records);
-                assert_eq!(records.len(), 1);
-                assert_eq!(records[0].0, key(1).narrowed());
-                assert_eq!(
-                    (records[0].1.hint, records[0].1.window, records[0].1.anchor),
-                    (hint, ALIAS_WINDOW, Some(anchor.narrowed()))
-                );
-                // The alias records reach the one slot that backs them.
-                let slots = set.book_slots(name);
-                assert_eq!(slots.len(), 1);
-                assert_eq!(
-                    (slots[0].slot.seg, slots[0].slot.slot, slots[0].window),
-                    (0, 0, ALIAS_WINDOW)
-                );
-                assert_eq!(
-                    (slots[0].hint, slots[0].anchor),
-                    (hint, Some(anchor.narrowed()))
-                );
-            }
-            let mut records = Vec::new();
-            set.book_occurrences("c", &mut records);
-            assert_eq!(records.len(), usize::from(normal_survives));
-            assert_eq!(set.book_slots("c").len(), usize::from(normal_survives));
-        }
-    }
 }
 
 /// [`identity`] of another model family, as a model upgrade publishes it.
@@ -3675,380 +2833,11 @@ fn a_cross_model_base_survives_a_previous_that_cannot_be_removed() {
     assert_eq!(generations_and_segments(&dir).0.len(), 2);
 }
 
-/// Two bases, `PREVIOUS` naming the first: the second set on disk a retirement frees.
-fn two_bases(work: &TempDir) -> PathBuf {
-    let dir = work.join("vectors");
-    install(&dir, &release(work, &v29(), None)).unwrap();
-    install(&dir, &release(work, &v31(), None)).unwrap();
-    assert_eq!(previous_generation(&dir), 1);
-    dir
-}
-
-#[test]
-fn retiring_previous_after_a_base_frees_the_old_set_and_the_live_one_still_opens() {
-    let work = TempDir::new("set_retire_base");
-    let dir = two_bases(&work);
-    let set = SegmentSet::open(&dir).unwrap();
-    let answers = everything(&set, 5);
-    let live = set.info().segments[0].id.clone();
-    drop(set);
-    let (_, segments) = generations_and_segments(&dir);
-    assert_eq!(segments.len(), 2, "both bases are kept before retiring");
-
-    let report = retire_previous(&dir).unwrap();
-    assert_eq!(
-        (report.generation, report.retired, report.retired_generation),
-        (2, true, Some(1))
-    );
-    assert!(report.bytes_freed > 0);
-    assert!(!dir.join(PREVIOUS).exists());
-    let (generations, segments) = generations_and_segments(&dir);
-    assert_eq!(generations, BTreeSet::from([files::generation_dir(2)]));
-    assert_eq!(segments, BTreeSet::from([live]));
-
-    let set = SegmentSet::open(&dir).unwrap();
-    assert_eq!(set.generation(), 2);
-    assert!(!set.info().recovered_from_previous);
-    assert_eq!(everything(&set, 5), answers);
-    drop(set);
-    // Retired already: nothing is left to do.
-    let again = retire_previous(&dir).unwrap();
-    assert_eq!(
-        (
-            again.generation,
-            again.retired,
-            again.retired_generation,
-            again.bytes_freed
-        ),
-        (2, false, None, 0)
-    );
-}
-
-/// After a delta, `PREVIOUS`'s generation shares the base with `CURRENT`'s: its own files go,
-/// the base stays.
-#[test]
-fn retiring_previous_after_a_delta_keeps_the_segments_current_uses() {
-    let work = TempDir::new("set_retire_delta");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    install(&dir, &release(&work, &v30(), Some(&v29()))).unwrap();
-    let (_, before) = generations_and_segments(&dir);
-
-    let report = retire_previous(&dir).unwrap();
-    assert_eq!((report.retired, report.retired_generation), (true, Some(1)));
-    let (generations, segments) = generations_and_segments(&dir);
-    assert_eq!(generations, BTreeSet::from([files::generation_dir(2)]));
-    assert_eq!(segments, before);
-    assert_eq!(SegmentSet::open(&dir).unwrap().info().library_version, 30);
-}
-
-#[test]
-fn retiring_without_previous_changes_nothing() {
-    let work = TempDir::new("set_retire_none");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    let before = (on_disk(&dir), generations_and_segments(&dir));
-    let report = retire_previous(&dir).unwrap();
-    assert_eq!(
-        (
-            report.generation,
-            report.retired,
-            report.retired_generation,
-            report.bytes_freed
-        ),
-        (1, false, None, 0)
-    );
-    assert_eq!((on_disk(&dir), generations_and_segments(&dir)), before);
-}
-
-#[test]
-fn garbage_accounting_skips_live_files_and_failed_deletions() {
-    let work = TempDir::new("set_gc_accounting");
-    let dir = two_bases(&work);
-    let previous = files::read_pointer(&dir, PREVIOUS).unwrap().unwrap();
-    let old = files::read_generation(&dir, &previous).unwrap();
-    let old_generation = dir.join(files::generation_dir(previous.generation));
-    let old_files = std::fs::read_dir(&old_generation)
-        .unwrap()
-        .chain(std::fs::read_dir(dir.join(SEGMENTS_DIR)).unwrap())
-        .flatten()
-        .filter(|entry| {
-            entry.path().parent() == Some(old_generation.as_path())
-                || entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(&old.segments[0].id)
-        });
-    let expected: u64 = old_files
-        .map(|entry| std::fs::read(entry.path()).unwrap().len() as u64)
-        .sum();
-    let blocked = dir.join(SEGMENTS_DIR).join("blocked.oxv");
-    std::fs::create_dir(&blocked).unwrap();
-    std::fs::write(blocked.join("keep"), b"not a removable segment file").unwrap();
-    let _lock = SetLock::take(&dir).unwrap();
-    files::remove_previous(&dir).unwrap();
-    let measured = std::cell::RefCell::new(Vec::new());
-    let freed = collect_garbage_with_sizes(&dir, |path| {
-        measured.borrow_mut().push(path.to_path_buf());
-        garbage_bytes(path)
-    });
-    assert_eq!(freed, expected);
-    assert!(blocked.join("keep").exists());
-    assert!(measured.into_inner().iter().all(|path| {
-        path == &old_generation
-            || path == &blocked
-            || path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(&old.segments[0].id)
-    }));
-}
-
-#[test]
-fn opened_retirement_without_a_fallback_does_not_reopen_the_generation() {
-    let work = TempDir::new("set_retire_no_reopen");
-    let dir = work.join("vectors");
-    install(&dir, &release(&work, &v29(), None)).unwrap();
-    let set = SegmentSet::open(&dir).unwrap();
-    let opened = set.opened_generation();
-    let segment = set.segments()[0].path().to_path_buf();
-    drop(set);
-    std::fs::remove_file(segment).unwrap();
-    let report =
-        retire_previous_for_open_generation(&dir, &opened, &CancellationToken::new()).unwrap();
-    assert_eq!(
-        (report.generation, report.retired, report.bytes_freed),
-        (1, false, 0)
-    );
-    assert!(retire_previous(&dir).is_err());
-}
-
-#[test]
-fn retiring_from_an_older_session_keeps_the_fallback() {
-    let work = TempDir::new("set_retire_stale_session");
-    let dir = two_bases(&work);
-    let before = generations_and_segments(&dir);
-    let cancel = CancellationToken::new();
-
-    let opened = OpenedGeneration(files::read_pointer(&dir, PREVIOUS).unwrap().unwrap());
-    let stale = retire_previous_for_open_generation(&dir, &opened, &cancel).unwrap();
-    assert_eq!((stale.generation, stale.retired), (2, false));
-    assert_eq!(previous_generation(&dir), 1);
-    assert_eq!(generations_and_segments(&dir), before);
-
-    let opened = SegmentSet::open(&dir).unwrap().opened_generation();
-    let mut different_set = opened.clone();
-    different_set.0.set_sha256 = "0".repeat(64);
-    let stale = retire_previous_for_open_generation(&dir, &different_set, &cancel).unwrap();
-    assert!(!stale.retired);
-    assert_eq!(previous_generation(&dir), 1);
-
-    let live = retire_previous_for_open_generation(&dir, &opened, &cancel).unwrap();
-    assert!(live.retired);
-}
-
-#[test]
-fn retiring_checks_vector_blocks_even_if_current_opens() {
-    let work = TempDir::new("set_retire_damaged_payload");
-    let dir = two_bases(&work);
-    let id = info(&dir).unwrap().unwrap().segments[0].id.clone();
-    damage_last_byte(&dir.join(format!("segments/{id}.oxv")));
-    let set = SegmentSet::open(&dir).unwrap();
-    assert_eq!(set.generation(), 2);
-    let opened = set.opened_generation();
-    drop(set);
-    let before = generations_and_segments(&dir);
-
-    let result = retire_previous_for_open_generation(&dir, &opened, &CancellationToken::new());
-    assert!(is_corrupt(result));
-    assert_eq!(previous_generation(&dir), 1);
-    assert_eq!(generations_and_segments(&dir), before);
-}
-
-#[test]
-fn cancelled_retirement_keeps_the_fallback() {
-    let work = TempDir::new("set_retire_cancelled");
-    let dir = two_bases(&work);
-    let opened = SegmentSet::open(&dir).unwrap().opened_generation();
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-
-    let result = retire_previous_for_open_generation(&dir, &opened, &cancel);
-    assert!(matches!(result, Err(SemanticSearchError::Cancelled)));
-    assert_eq!(previous_generation(&dir), 1);
-}
-
-/// `PREVIOUS` is the only generation that opens: retiring it is refused, and the set keeps
-/// serving it.
-#[test]
-fn retiring_is_refused_while_current_does_not_open() {
-    fn damage_a_bitmap(dir: &Path) {
-        let current = files::read_pointer(dir, CURRENT).unwrap().unwrap();
-        let generation = dir.join(files::generation_dir(current.generation));
-        let del = std::fs::read_dir(&generation)
-            .unwrap()
-            .flatten()
-            .find(|entry| entry.file_name().to_string_lossy().ends_with(".del"))
-            .unwrap()
-            .path();
-        let mut bytes = std::fs::read(&del).unwrap();
-        bytes[20] ^= 1;
-        std::fs::write(&del, bytes).unwrap();
-    }
-    type Damage = fn(&Path);
-    let damages: [(&str, Damage); 4] = [
-        ("bitmap", damage_a_bitmap),
-        ("garbage", |dir| break_current(dir, Broken::Garbage)),
-        ("directory", |dir| break_current(dir, Broken::Directory)),
-        ("missing", |dir| {
-            std::fs::remove_file(dir.join(CURRENT)).unwrap()
-        }),
-    ];
-    for (name, damage) in damages {
-        let work = TempDir::new("set_retire_refused");
-        let dir = two_bases(&work);
-        damage(&dir);
-        let before = (on_disk(&dir), generations_and_segments(&dir));
-        let refused = retire_previous(&dir);
-        assert!(
-            matches!(
-                refused,
-                Err(SemanticSearchError::VectorStore(
-                    VectorStoreError::Corrupted { .. }
-                ))
-            ),
-            "{name}: {refused:?}"
-        );
-        assert_eq!(
-            (on_disk(&dir), generations_and_segments(&dir)),
-            before,
-            "{name}"
-        );
-        let set = SegmentSet::open(&dir).unwrap();
-        assert_eq!(set.generation(), 1, "{name}");
-        assert!(set.info().recovered_from_previous, "{name}");
-    }
-}
-
-#[test]
-fn retiring_where_nothing_is_installed_is_refused_and_creates_nothing() {
-    let work = TempDir::new("set_retire_missing");
-    let dir = work.join("vectors");
-    let nothing_installed = |dir: &Path| {
-        matches!(
-            retire_previous(dir),
-            Err(SemanticSearchError::Artifact(
-                ArtifactError::MetadataUnusable { .. }
-            ))
-        )
-    };
-    assert!(nothing_installed(&dir));
-    assert!(!dir.exists(), "the lock would have created it");
-    std::fs::create_dir(&dir).unwrap();
-    assert!(nothing_installed(&dir));
-}
-
-/// While an install or a compaction holds the lock, a retirement is refused as they refuse
-/// one another, and changes nothing.
-#[test]
-fn retiring_never_waits_behind_an_install() {
-    let work = TempDir::new("set_retire_busy");
-    let dir = two_bases(&work);
-    let before = (on_disk(&dir), generations_and_segments(&dir));
-    let held = files::SetLock::take(&dir).unwrap();
-    match retire_previous(&dir) {
-        Err(SemanticSearchError::Artifact(ArtifactError::Io { source, .. })) => {
-            assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock)
-        }
-        other => panic!("a locked set must refuse a retirement, got {other:?}"),
-    }
-    assert_eq!((on_disk(&dir), generations_and_segments(&dir)), before);
-    drop(held);
-    assert!(retire_previous(&dir).unwrap().retired);
-}
-
-/// A crash after `PREVIOUS` is gone and before anything is collected leaves `CURRENT` as it
-/// was: the next open serves it and collects what the retirement did not.
-#[test]
-fn a_crash_while_retiring_leaves_a_set_that_opens() {
-    let work = TempDir::new("set_retire_crash");
-    let dir = two_bases(&work);
-    let answers = everything(&SegmentSet::open(&dir).unwrap(), 9);
-
-    CRASH_AT.with(|crash| crash.set(Some(Step::PreviousRetired)));
-    let crashed = retire_previous(&dir);
-    CRASH_AT.with(|crash| crash.set(None));
-    assert!(
-        matches!(
-            crashed,
-            Err(SemanticSearchError::Artifact(
-                ArtifactError::InterruptedInstall { .. }
-            ))
-        ),
-        "{crashed:?}"
-    );
-    assert!(!dir.join(PREVIOUS).exists());
-    assert!(dir.join(files::generation_dir(1)).exists(), "not collected");
-
-    let set = SegmentSet::open(&dir).unwrap();
-    assert_eq!(set.generation(), 2);
-    assert!(!set.info().recovered_from_previous);
-    assert_eq!(everything(&set, 9), answers);
-    drop(set);
-    let (generations, segments) = generations_and_segments(&dir);
-    assert_eq!(generations, BTreeSet::from([files::generation_dir(2)]));
-    assert_eq!(segments.len(), 1);
-}
-
-/// A `PREVIOUS` that does not read is no fallback: it goes like one that does.
-#[test]
-fn an_unreadable_previous_is_retired_too() {
-    for how in [Broken::Garbage, Broken::Directory] {
-        let work = TempDir::new("set_retire_unreadable");
-        let dir = two_bases(&work);
-        let previous = dir.join(PREVIOUS);
-        std::fs::remove_file(&previous).unwrap();
-        match how {
-            Broken::Garbage => std::fs::write(&previous, b"damaged").unwrap(),
-            Broken::Directory => std::fs::create_dir(&previous).unwrap(),
-        }
-        let report = retire_previous(&dir).unwrap();
-        assert_eq!(
-            (report.retired, report.retired_generation),
-            (true, None),
-            "{how:?}"
-        );
-        assert!(!previous.exists(), "{how:?}");
-        assert_eq!(
-            generations_and_segments(&dir).0,
-            BTreeSet::from([files::generation_dir(2)]),
-            "{how:?}"
-        );
-    }
-}
-
-/// A reader of the generation `PREVIOUS` named keeps answering from what it mapped.
-#[test]
-fn a_reader_of_the_retired_generation_keeps_answering() {
-    let work = TempDir::new("set_retire_reader");
-    let dir = two_bases(&work);
-    let current = std::fs::read(dir.join(CURRENT)).unwrap();
-    std::fs::remove_file(dir.join(CURRENT)).unwrap();
-    let reader = SegmentSet::open_without_recovery(&dir).unwrap();
-    assert_eq!(reader.generation(), 1);
-    let answers = everything(&reader, 4);
-    files::write_pointer(&dir, CURRENT, &current).unwrap();
-
-    assert!(retire_previous(&dir).unwrap().retired);
-    assert_eq!(everything(&reader, 4), answers);
-}
-
 /// Occurrence rows are checked with the block CRCs, not at open: an install refuses a
-/// segment whose rows are unsound, a set already holding one opens and searches without
-/// using the row, and a scrub condemns it.
+/// segment whose rows are unsound, and a set already holding one opens and searches without
+/// using the row.
 #[test]
-fn unsound_occurrence_rows_are_refused_by_install_and_scrub_not_open() {
+fn unsound_occurrence_rows_are_refused_by_install_not_open() {
     use crate::semantic::oxv::format::{Header, SectionKind};
     use crate::semantic::oxv::occurrence::Occurrence;
     use crate::semantic::oxv::testing::reseal;
@@ -4132,8 +2921,6 @@ fn unsound_occurrence_rows_are_refused_by_install_and_scrub_not_open() {
     set.book_occurrences("a", &mut records);
     assert_eq!(records.len(), 2);
     drop(set);
-    refused(scrub(&dir, &CancellationToken::new()).map(|_| ()));
-    assert!(dir.join(format!("segments/{id}.corrupt")).exists());
 
     written.sha256 = Sha256::digest(damage(&path)).into();
     let fresh = work.join("fresh");

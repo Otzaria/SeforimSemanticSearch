@@ -5,7 +5,7 @@ use crate::semantic::ivf::fixture::{keyed_vectors, Quantizer};
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::reader::Segment as OxvSegment;
 use crate::semantic::oxv::testing::{key, spec, write_segment, Random, TempDir, TestBook};
-use crate::semantic::segment_set::install::{Step, CRASH_AT};
+use crate::semantic::segment_set::install::{Step, AT_STEP, CRASH_AT};
 use crate::semantic::segment_set::{
     InstallExpectation, ReleaseIvf, ReleaseManifest, ReleaseSegment,
 };
@@ -657,6 +657,83 @@ fn a_scrub_condemns_a_damaged_index_and_the_set_falls_back() {
     assert_eq!(set.library_version(), 30);
 }
 
+/// A set whose damage another scrub condemned and an install repaired after this one read the
+/// damaged bytes: this one's verdict does not stay on the repaired index.
+#[test]
+fn a_scrub_an_install_overtakes_condemns_nothing() {
+    let dir = TempDir::new("keyed_scrub_overtaken");
+    let (set_dir, base, _) = a_base(&dir);
+    damage(&set_dir);
+    let mut repair = Some((set_dir.clone(), base));
+    AT_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |step| {
+            if step != Step::DamageRead {
+                return;
+            }
+            let (set_dir, base) = repair.take().expect("one damaged index");
+            // On another thread, as the hook is this one's.
+            std::thread::spawn(move || {
+                assert!(scrub(&set_dir, &CancellationToken::new()).is_err());
+                install_release(&set_dir, &base).unwrap();
+            })
+            .join()
+            .unwrap();
+        }))
+    });
+    let report = scrub(&set_dir, &CancellationToken::new());
+    AT_STEP.with(|slot| *slot.borrow_mut() = None);
+    assert!(report.unwrap().superseded);
+    assert_eq!(KeyedSet::open(&set_dir).unwrap().library_version(), 30);
+    let again = scrub(&set_dir, &CancellationToken::new()).unwrap();
+    assert!(!again.superseded);
+}
+
+/// A base and a delta, compacted, are the new base: the codes of the same texts on the same
+/// quantizer, list by list and place by place, id and bytes. The delta adds texts and ships one
+/// again; the library lost others.
+#[test]
+fn a_base_and_a_delta_compacted_are_the_new_base() {
+    let dir = TempDir::new("keyed_delta_equals_base");
+    let (set_dir, _, _) = a_base(&dir);
+    let set = KeyedSet::open(&set_dir).unwrap();
+    let delta = release(&dir, 31, Some(30), &[41, 42, 9], Some(set.layout(0)));
+    // The new library's texts, in the order the catalog gives them.
+    let mut texts: Vec<u64> = (1..=42).filter(|n| n % 7 != 0).collect();
+    texts.sort_unstable_by_key(|&n| value(n));
+    let whole = release(&dir, 31, None, &texts, Some(set.layout(0)));
+    drop(set);
+    install_release(&set_dir, &delta).unwrap();
+    let lines = Lines::of(&texts.iter().map(|&n| (n, "id:1", 0)).collect::<Vec<_>>());
+    let report = compact(
+        &set_dir,
+        &forced(),
+        &TestSource(lines.clone()),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        (report.vectors_before, report.vectors_after),
+        (43, texts.len() as u64)
+    );
+
+    let compacted = open(&set_dir, &lines);
+    let compacted = compacted.layout(0);
+    let whole = IvfLayout::open(&whole.index).unwrap();
+    assert!(compacted.same_quantizer(&whole));
+    assert_eq!(compacted.nlist(), whole.nlist());
+    let slots = |layout: &IvfLayout, list: usize| -> Vec<(i64, Vec<u8>)> {
+        layout
+            .ids(list)
+            .iter()
+            .enumerate()
+            .map(|(at, id)| (id, layout.code(list, at).to_vec()))
+            .collect()
+    };
+    for list in 0..whole.nlist() {
+        assert_eq!(slots(compacted, list), slots(&whole, list), "list {list}");
+    }
+}
+
 /// The set's one index file, its bytes changed near the end.
 fn damage(set_dir: &Path) -> PathBuf {
     let set = KeyedSet::open(set_dir).unwrap();
@@ -1126,4 +1203,178 @@ fn a_retrain_without_room_is_refused_unless_it_is_already_applied() {
     let again = install();
     set_available_for_tests(None);
     assert!(again.unwrap().already_applied);
+}
+
+/// Two bases, `PREVIOUS` naming the first; and the lines of both.
+fn two_bases(dir: &TempDir) -> (PathBuf, Lines) {
+    let (set_dir, _, lines) = a_base(dir);
+    let next = release(dir, 31, None, &(1..=40).collect::<Vec<_>>(), None);
+    install_release(&set_dir, &next).unwrap();
+    assert!(set_dir.join(PREVIOUS).exists());
+    (set_dir, lines)
+}
+
+/// The generation directories and the index files on disk.
+fn kept(set_dir: &Path) -> (usize, usize) {
+    let count = |dir: &Path, wanted: &dyn Fn(&str) -> bool| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| wanted(&entry.file_name().to_string_lossy()))
+            .count()
+    };
+    (
+        count(set_dir, &|name| name.starts_with("gen-")),
+        count(&set_dir.join(SEGMENTS_DIR), &|name| {
+            name.ends_with(".faiss")
+        }),
+    )
+}
+
+fn answers(set: &KeyedSet) -> Vec<(ChunkKey, f32)> {
+    search(set, 7, None)
+        .iter()
+        .map(|hit| (hit.key, hit.score))
+        .collect()
+}
+
+#[test]
+fn retiring_previous_frees_the_old_set_and_the_live_one_answers_alike() {
+    let dir = TempDir::new("keyed_retire");
+    let (set_dir, lines) = two_bases(&dir);
+    let set = open(&set_dir, &lines);
+    let (opened, before) = (set.opened_generation(), answers(&set));
+    drop(set);
+    assert_eq!(kept(&set_dir), (2, 2));
+
+    let retire = || retire_previous(&set_dir, Some(&opened), &CancellationToken::new()).unwrap();
+    let report = retire();
+    assert_eq!(
+        (report.generation, report.retired, report.retired_generation),
+        (2, true, Some(1))
+    );
+    assert!(!set_dir.join(PREVIOUS).exists());
+    assert_eq!(kept(&set_dir), (1, 1));
+    let set = open(&set_dir, &lines);
+    assert!(!set.info().recovered_from_previous);
+    assert_eq!(answers(&set), before);
+    drop(set);
+    // Nothing is left to give up, and nothing is opened to say so.
+    std::fs::remove_dir_all(set_dir.join(SEGMENTS_DIR)).unwrap();
+    let again = retire();
+    assert_eq!((again.retired, again.retired_generation), (false, None));
+}
+
+/// After a delta, `PREVIOUS`'s generation shares the base with `CURRENT`'s: the base stays.
+#[test]
+fn retiring_previous_after_a_delta_keeps_the_indexes_current_uses() {
+    let dir = TempDir::new("keyed_retire_delta");
+    let (set_dir, _, _) = a_base(&dir);
+    let set = KeyedSet::open(&set_dir).unwrap();
+    let delta = release(&dir, 31, Some(30), &[41], Some(set.layout(0)));
+    drop(set);
+    install_release(&set_dir, &delta).unwrap();
+    assert!(
+        retire_previous(&set_dir, None, &CancellationToken::new())
+            .unwrap()
+            .retired
+    );
+    assert_eq!(kept(&set_dir), (1, 2));
+    assert_eq!(KeyedSet::open(&set_dir).unwrap().library_version(), 31);
+}
+
+/// A set open on the generation a retirement drops answers as before, from what it mapped.
+#[test]
+fn a_reader_of_the_retired_generation_keeps_answering() {
+    let dir = TempDir::new("keyed_retired_reader");
+    let (set_dir, _, lines) = a_base(&dir);
+    let reader = open(&set_dir, &lines);
+    let before = answers(&reader);
+    assert!(!before.is_empty());
+    let next = release(&dir, 31, None, &(1..=40).collect::<Vec<_>>(), None);
+    install_release(&set_dir, &next).unwrap();
+
+    let report = retire_previous(&set_dir, None, &CancellationToken::new()).unwrap();
+    assert_eq!(report.retired_generation, Some(reader.generation()));
+    assert!(!generation_path(&set_dir, reader.generation()).exists());
+    assert_eq!(answers(&reader), before);
+}
+
+/// Another session's generation, a cancel, another holder of the lock, and a `CURRENT` that
+/// does not open: each keeps the fallback.
+#[test]
+fn a_retirement_that_may_not_run_keeps_the_fallback() {
+    let dir = TempDir::new("keyed_retire_refused");
+    let (set_dir, _) = two_bases(&dir);
+    let kept_previous = || {
+        assert!(set_dir.join(PREVIOUS).exists());
+        assert_eq!(kept(&set_dir), (2, 2));
+    };
+    let old = OpenedGeneration::of(read_pointer(&set_dir, PREVIOUS).unwrap().unwrap());
+    let stale = retire_previous(&set_dir, Some(&old), &CancellationToken::new()).unwrap();
+    assert_eq!((stale.generation, stale.retired), (2, false));
+    kept_previous();
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        retire_previous(&set_dir, None, &cancel),
+        Err(SemanticSearchError::Cancelled)
+    ));
+    kept_previous();
+
+    let held = SetLock::take(&set_dir).unwrap();
+    match retire_previous(&set_dir, None, &CancellationToken::new()) {
+        Err(SemanticSearchError::Artifact(ArtifactError::Io { source, .. })) => {
+            assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock)
+        }
+        other => panic!("a locked set must refuse a retirement, got {other:?}"),
+    }
+    drop(held);
+    kept_previous();
+
+    let missing = dir.join("missing");
+    assert!(retire_previous(&missing, None, &CancellationToken::new()).is_err());
+    assert!(!missing.exists());
+
+    let set = KeyedSet::open(&set_dir).unwrap();
+    let index = set_dir.join(&set.document.segments[0].index.file);
+    drop(set);
+    let bytes = std::fs::read(&index).unwrap();
+    std::fs::write(&index, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(retire_previous(&set_dir, None, &CancellationToken::new()).is_err());
+    kept_previous();
+    let set = KeyedSet::open(&set_dir).unwrap();
+    assert!(set.info().recovered_from_previous);
+    assert_eq!(set.library_version(), 30);
+}
+
+/// A crash after `PREVIOUS` is gone and before anything is collected: the next open serves
+/// `CURRENT` and collects the rest.
+#[test]
+fn a_crash_while_retiring_leaves_a_set_that_opens() {
+    let dir = TempDir::new("keyed_retire_crash");
+    let (set_dir, _) = two_bases(&dir);
+    CRASH_AT.with(|crash| crash.set(Some(Step::PreviousRetired)));
+    let crashed = retire_previous(&set_dir, None, &CancellationToken::new());
+    CRASH_AT.with(|crash| crash.set(None));
+    assert!(crashed.is_err());
+    assert!(!set_dir.join(PREVIOUS).exists());
+    assert_eq!(kept(&set_dir), (2, 2), "not collected");
+    let set = KeyedSet::open(&set_dir).unwrap();
+    assert!(!set.info().recovered_from_previous);
+    assert_eq!(set.library_version(), 31);
+    assert_eq!(kept(&set_dir), (1, 1));
+}
+
+/// A `PREVIOUS` that does not read is no fallback: it goes like one that does.
+#[test]
+fn an_unreadable_previous_is_retired_too() {
+    let dir = TempDir::new("keyed_retire_unreadable");
+    let (set_dir, _) = two_bases(&dir);
+    std::fs::write(set_dir.join(PREVIOUS), b"damaged").unwrap();
+    let report = retire_previous(&set_dir, None, &CancellationToken::new()).unwrap();
+    assert_eq!((report.retired, report.retired_generation), (true, None));
+    assert!(!set_dir.join(PREVIOUS).exists());
+    assert_eq!(kept(&set_dir), (1, 1));
 }
