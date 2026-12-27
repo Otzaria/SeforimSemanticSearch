@@ -20,6 +20,13 @@ const MAX_HISTORY: usize = 64;
 pub const CACHE_FILE: &str = "semantic-catalog.json";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The repositories a model may be downloaded from: this one, and the archived one that
+/// catalogues already published or cached name.
+const MODEL_REPOSITORIES: [&str; 2] = [
+    "Otzaria/SeforimSemanticSearch",
+    "Otzaria/otzaria-semantic-search",
+];
+
 const BUNDLED_FAMILIES: [&str; 3] = [
     "otzaria/Meivin-Embed-QA491-native256",
     "otzaria/Pardes-QA491-int8-384",
@@ -160,8 +167,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// `baseUrl` as the app trusts it: `https://github.com/Otzaria/otzaria-semantic-search/
-/// releases/download/<tag>`.
+/// `baseUrl` as the app trusts it: `https://github.com/<repository>/releases/download/<tag>`,
+/// the repository one of [`MODEL_REPOSITORIES`].
 fn trusted_base(base: &str) -> bool {
     let Ok(uri) = url::Url::parse(base) else {
         return false;
@@ -180,7 +187,8 @@ fn trusted_base(base: &str) -> bool {
         && uri.username().is_empty()
         && uri.password().is_none()
         && segments.len() == 5
-        && segments[..4].join("/") == "Otzaria/otzaria-semantic-search/releases/download"
+        && MODEL_REPOSITORIES.contains(&segments[..2].join("/").as_str())
+        && segments[2..4] == ["releases", "download"]
         && is_release_tag(&segments[4])
 }
 
@@ -614,16 +622,17 @@ fn upsert(history: &mut Vec<(String, Value)>, id: String, raw: Value) {
 }
 
 /// Whether two catalogue entries describe the same profile: all of it but where its vector
-/// releases are found (`vectorReleasePrefix`), which a later revision may change.
+/// releases (`vectorReleasePrefix`) and its model (`baseUrl`) are, which a revision may change.
 fn same_profile(a: &Value, b: &Value) -> bool {
-    let without_prefix = |entry: &Value| {
+    let without_places = |entry: &Value| {
         let mut entry = entry.clone();
         if let Some(fields) = entry.as_object_mut() {
             fields.remove("vectorReleasePrefix");
+            fields.remove("baseUrl");
         }
         entry
     };
-    without_prefix(a) == without_prefix(b)
+    without_places(a) == without_places(b)
 }
 
 /// Every profile of `catalog` into `history`, refused when it changes one already there
@@ -755,10 +764,32 @@ mod tests {
             "https://github.com/Otzaria/otzaria-semantic-search/releases/download/latest",
             "https://github.com/Otzaria/otzaria-semantic-search/releases/download/m/",
             "https://github.com/Otzaria/otzaria-semantic-search/releases/download/m?x=1",
+            "http://github.com/Otzaria/SeforimSemanticSearch/releases/download/m",
+            "https://github.com:444/Otzaria/SeforimSemanticSearch/releases/download/m",
+            "https://github.com.example.com/Otzaria/SeforimSemanticSearch/releases/download/m",
+            "https://user@github.com/Otzaria/SeforimSemanticSearch/releases/download/m",
+            "https://github.com/Otzaria/SeforimSemanticSearch/releases/download/latest",
+            "https://github.com/Otzaria/SeforimSemanticSearch/releases/latest/download",
+            "https://github.com/Otzaria/SeforimSemanticSearch/releases/download/m/",
+            "https://github.com/Otzaria/SeforimSemanticSearch/releases/download/m?x=1",
+            "https://github.com/Otzaria/SeforimSemanticSearch/releases/download/m#x",
+            "https://github.com/Otzaria/SeforimSemanticSearch/raw/download/m",
+            "https://github.com/Otzaria/SeforimSemanticSearch2/releases/download/m",
+            "https://github.com/Otzaria/seforimsemanticsearch/releases/download/m",
+            "https://github.com/Otzaria/SeforimSearchEngine/releases/download/m",
+            "https://github.com/Otzaria-/SeforimSemanticSearch/releases/download/m",
+            "https://github.com/0tzaria/SeforimSemanticSearch/releases/download/m",
+            "https://github.com/Otzaria%2FSeforimSemanticSearch/releases/download/x/m",
         ] {
             let mut json = json.clone();
             json["profiles"][0]["baseUrl"] = base.into();
             assert!(refused(&json), "{base}");
+        }
+        for repository in ["SeforimSemanticSearch", "otzaria-semantic-search"] {
+            let base = format!("https://github.com/Otzaria/{repository}/releases/download/m-v2");
+            let mut json = json.clone();
+            json["profiles"][0]["baseUrl"] = base.clone().into();
+            assert!(!refused(&json), "{base}");
         }
         let mut encoded = json.clone();
         encoded["profiles"][0]["baseUrl"] =
@@ -881,6 +912,50 @@ mod tests {
             .unwrap();
         assert!(store.preferred().is_none());
         assert!(store.for_family("otzaria/Daas-P256-v1").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A later revision may move the model's files to another trusted address, and nothing
+    /// else of them: each stays pinned by its name, size and SHA-256.
+    #[test]
+    fn a_model_s_address_may_move_and_its_files_may_not_change() {
+        const MOVED: &str =
+            "https://github.com/Otzaria/SeforimSemanticSearch/releases/download/model-daas-p256-e4l8-v2";
+        let dir = scratch("moved");
+        let mut store = CatalogStore::new(&dir, "u");
+        store.refresh(&revised(1, |_| {})).unwrap();
+        for (pointer, value) in [
+            ("/license/sha256", Value::from("0".repeat(64))),
+            ("/license/size", 1.into()),
+            ("/license/name", "LICENSE.txt".into()),
+            ("/notice", Value::Null),
+            ("/label", "other".into()),
+        ] {
+            let changed = revised(2, |j| {
+                let profile = &mut j["profiles"][0];
+                profile["baseUrl"] = MOVED.into();
+                *profile.pointer_mut(pointer).unwrap() = value.clone();
+            });
+            let error = store.refresh(&changed).unwrap_err().to_string();
+            assert!(error.contains("immutable"), "{pointer}: {error}");
+        }
+        // The graph, the tokenizer and `model.json` are held to the identity besides.
+        let entry = serde_json::from_str::<Value>(OTZARIA).unwrap()["profiles"][0].clone();
+        for field in ["identityJson", "identity", "graph", "tokenizer"] {
+            let mut changed = entry.clone();
+            changed[field] = "other".into();
+            assert!(!same_profile(&entry, &changed), "{field}");
+        }
+
+        let before = store.preferred().unwrap().clone();
+        store
+            .refresh(&revised(2, |j| j["profiles"][0]["baseUrl"] = MOVED.into()))
+            .unwrap();
+        let mut again = CatalogStore::new(&dir, "u");
+        again.load().unwrap();
+        let after = again.for_family("otzaria/Daas-P256-v1").unwrap();
+        assert_eq!(after.url_of(&after.graph), format!("{MOVED}/model.onnx"));
+        assert_eq!(after.files(), before.files());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

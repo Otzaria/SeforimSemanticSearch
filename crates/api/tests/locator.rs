@@ -85,8 +85,8 @@ fn asked(github: &FakeGithub, what: &str) -> usize {
     github.log().iter().filter(|l| l.contains(what)).count()
 }
 
-const TAG_API: &str = "api.github.com/repos/Otzaria/otzaria-semantic-search/releases/tags/";
-const PAGE: &str = "HEAD github.com/Otzaria/otzaria-semantic-search/releases/tag/";
+const TAG_API: &str = "api.github.com/repos/Otzaria/SeforimLibrary/releases/tags/";
+const PAGE: &str = "HEAD github.com/Otzaria/SeforimLibrary/releases/tag/";
 const LIST: &str = "releases?per_page=";
 
 #[test]
