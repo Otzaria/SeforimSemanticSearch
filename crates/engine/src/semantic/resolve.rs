@@ -129,32 +129,6 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
-/// The application's index, as compaction asks it: which key each live line of a book
-/// holds today.
-pub trait LiveKeySource {
-    /// The library version the index holds. Records are re-anchored only on an index of the
-    /// set's own version: against another, a missing key is a library change, not a stale
-    /// record.
-    fn library_version(&self) -> u32;
-
-    /// Resolve and verify one occurrence within its book against the live index.
-    /// Returned records must name the same book. None means the source
-    /// does not support full verification; Some(empty) means no live occurrence remains.
-    fn resolve_record(
-        &self,
-        _key: ChunkKey,
-        _record: &RecordRef,
-        _cancel: &CancellationToken,
-    ) -> Result<Option<Vec<RecordRef>>, ResolveError> {
-        Ok(None)
-    }
-
-    /// Fill `out` with `(ordinal, chunk key column value)` for every live line of `book`
-    /// — [`ChunkKey::column_value`], `0` for a line that is not embedded — and return
-    /// `false` when the index holds no such book, whose records are then kept as they are.
-    fn book_keys(&self, book: &str, out: &mut Vec<(u32, u64)>) -> Result<bool, ResolveError>;
-}
-
 /// One live line a hit resolved to, described by the live index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedLine {

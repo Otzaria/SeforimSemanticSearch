@@ -11,8 +11,7 @@ use crate::semantic::chunk_key::ChunkKey;
 use crate::semantic::chunker::ChunkerConfig;
 use crate::semantic::oxv::codec::{Codec, CodecSpec};
 use crate::semantic::oxv::reader::Segment;
-use crate::semantic::resolve::{LiveKeySource, ResolveError};
-use crate::semantic::segment_set::{compact, CompactionPolicy, SegmentSet};
+use crate::semantic::segment_set::SegmentSet;
 use crate::semantic::versioning::{ModelIdentity, ModelPackage};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -209,36 +208,6 @@ fn contents(segment: &Segment) -> Contents {
         .collect();
     let books = segment.books().iter().map(|b| b.name.to_string()).collect();
     (slots, extras, books)
-}
-
-/// The live index of a plan's library, for compaction to re-anchor on.
-struct Live(u32, BTreeMap<String, Vec<(u32, u64)>>);
-
-impl Live {
-    fn of(plan: &Plan) -> Self {
-        let mut books: BTreeMap<String, Vec<(u32, u64)>> = BTreeMap::new();
-        // An index's column holds each line's first window only.
-        for record in plan.records.iter().filter(|record| record.window == 0) {
-            books
-                .entry(plan.books.name(record.book).to_string())
-                .or_default()
-                .push((record.ordinal, record.key().column_value()));
-        }
-        Self(plan.manifest.library_version, books)
-    }
-}
-
-impl LiveKeySource for Live {
-    fn library_version(&self) -> u32 {
-        self.0
-    }
-
-    fn book_keys(&self, book: &str, out: &mut Vec<(u32, u64)>) -> Result<bool, ResolveError> {
-        Ok(self.1.get(book).is_some_and(|lines| {
-            out.extend_from_slice(lines);
-            true
-        }))
-    }
 }
 
 /// A recipe with windows: small enough that every line of [`text`] has some.

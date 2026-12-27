@@ -21,6 +21,7 @@
 //! | [`install_retrain`] | a server's retrain release and the catalog | a new generation, every index relisted |
 //! | [`info`] | the directory | nothing |
 //! | [`scrub`] | the directory | marks a damaged index |
+//! | [`retire_previous`] | the directory | drops `PREVIOUS`, and its garbage with it |
 
 mod compact;
 mod install;
@@ -47,6 +48,7 @@ use crate::semantic::segment_set::files::{
     self, corrupted, generation_path, read_pointer, Pointer, PointerFault, SetLock, CURRENT,
     PREVIOUS, SEGMENTS_DIR, SET_FILE,
 };
+use crate::semantic::segment_set::install::{reached, Step};
 use crate::semantic::segment_set::{
     collect_garbage_of, recover_with, CompactionPolicy, OpenedGeneration, SegmentInfo, SetInfo,
 };
@@ -346,7 +348,7 @@ pub(crate) fn recover(dir: &Path) -> Result<(), ArtifactError> {
 }
 
 pub(crate) fn collect_garbage(dir: &Path) {
-    collect_garbage_of(dir, &segment_ids, |_| 0);
+    collect_garbage_of(dir, &segment_ids);
 }
 
 /// Whether the set at `dir` is a keyed set: what `CURRENT` — or `PREVIOUS` — names declares
@@ -1404,22 +1406,12 @@ pub fn scrub(
             let sha256 = files::hash_file(&path, cancel)?;
             bytes += file.size;
             if sha256 != file.sha256 {
-                files::damage_found();
                 let reason = format!(
                     "{} holds SHA-256 {sha256}, and its generation names {}",
                     path.display(),
                     file.sha256
                 );
-                let verdict = files::Verdict {
-                    sha256: sha256.clone(),
-                    reason: reason.clone(),
-                };
-                let verdict_path = files::verdict_path(dir, &entry.id);
-                let json = serde_json::to_vec(&verdict).expect("a verdict serializes");
-                files::write_atomically(&verdict_path, &json).map_err(files::io_error(format!(
-                    "writing {}",
-                    verdict_path.display()
-                )))?;
+                files::condemn(dir, &entry.id, &sha256, &reason)?;
                 log::error!("Scrub of {}: {reason}", dir.display());
                 return Err(corrupted(reason).into());
             }
@@ -1434,8 +1426,10 @@ pub fn scrub(
     })
 }
 
-/// [`retire_previous`](crate::semantic::segment_set::retire_previous) for a keyed set: drop
-/// `PREVIOUS` once `CURRENT`'s generation opens, if it is still the one `opened` names.
+/// Give up the fallback: drop `PREVIOUS`, and what only it kept, once `CURRENT`'s generation
+/// opens, if it is still the one `opened` names. A crash leaves `CURRENT` as it was, and what
+/// was not collected yet to the next open. A reader of the dropped generation keeps answering
+/// from what it mapped.
 pub fn retire_previous(
     dir: &Path,
     opened: Option<&OpenedGeneration>,
@@ -1459,7 +1453,6 @@ pub fn retire_previous(
         generation: current.generation,
         retired,
         retired_generation,
-        bytes_freed: 0,
     };
     if opened.is_some_and(|opened| !opened.names(&current)) || matches!(previous, Ok(None)) {
         return Ok(report(false, None));
@@ -1470,6 +1463,7 @@ pub fn retire_previous(
         "removing {}",
         dir.join(PREVIOUS).display()
     )))?;
+    reached(Step::PreviousRetired)?;
     collect_garbage(dir);
     Ok(report(true, retired_generation))
 }

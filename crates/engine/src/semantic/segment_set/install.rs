@@ -263,7 +263,7 @@ pub(crate) enum Step {
     GenerationWritten,
     PreviousWritten,
     CurrentFlipped,
-    /// [`retire_previous`](super::retire_previous): `PREVIOUS` removed, nothing collected.
+    /// [`retire_previous`](crate::semantic::keyed_set::retire_previous): `PREVIOUS` removed, nothing collected.
     PreviousRetired,
 }
 
