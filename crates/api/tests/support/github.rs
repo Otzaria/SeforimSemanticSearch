@@ -12,9 +12,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-pub const OWNER_REPO: &str = "Otzaria/otzaria-semantic-search";
-pub const API_BASE: &str = "https://api.github.com/repos/Otzaria/otzaria-semantic-search";
-pub const WEB_BASE: &str = "https://github.com/Otzaria/otzaria-semantic-search";
+pub const OWNER_REPO: &str = "Otzaria/SeforimLibrary";
+pub const API_BASE: &str = "https://api.github.com/repos/Otzaria/SeforimLibrary";
+pub const WEB_BASE: &str = "https://github.com/Otzaria/SeforimLibrary";
 pub const CATALOG_URL: &str = "https://catalog.test/semantic/catalog.json";
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -285,7 +285,7 @@ fn answer(state: &State, target: &str, start: usize, length: Option<usize>) -> A
             .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
             .and_then(|v| v.parse::<usize>().ok())
     };
-    let api = "api.github.com/repos/Otzaria/otzaria-semantic-search/releases";
+    let api = "api.github.com/repos/Otzaria/SeforimLibrary/releases";
     if path.starts_with("api.github.com/") && state.api_down {
         return Answer {
             status: 503,

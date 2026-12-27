@@ -28,7 +28,7 @@ pub const LIBRARY_VERSION: u32 = 30;
 pub const PREFIX: &str = "vectors-test-p64-";
 pub const FAMILY: &str = "otzaria/Test-P64-v1";
 pub const MODEL_BASE: &str =
-    "https://github.com/Otzaria/otzaria-semantic-search/releases/download/model-test";
+    "https://github.com/Otzaria/SeforimSemanticSearch/releases/download/model-test";
 
 /// `(book.id, text)` in reading order; a line's index is its place among its book's lines.
 pub const LINES: [(u64, &str); 5] = [

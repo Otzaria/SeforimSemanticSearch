@@ -156,12 +156,14 @@ and the IVF layout it reads ids from.
   the copy it bundles. Same format and checks, literally: schema 1, a revision, up to 16
   profiles with one family each, each profile's files (`graph`, `tokenizer`, `identity`,
   `license`, `notice`) pinned by size and SHA-256 and agreeing with its `identityJson` (package
-  checksum, tokenizer, `model.json` bytes), its model at the official releases on github.com,
+  checksum, tokenizer, `model.json` bytes), its model at the official releases on github.com
+  (this repository's, or the archived `otzaria-semantic-search`'s that older catalogues name),
   the app's bundled families refused, and the app's model contract: a chunking identity among
   its known recipes with that recipe's normalization and text versions, 512 tokens, 128 for a
   query, pooling in the graph. The current model is the `recommended` profile; a catalogue with
   none offers no update. The store (`semantic-catalog.json` in the set directory) keeps the last
-  good catalogue and every profile any catalogue named, by immutable ID and one per family; a
+  good catalogue and every profile any catalogue named, by ID and one per family, immutable but
+  for where its vectors and its model are published (`vectorReleasePrefix`, `baseUrl`); a
   catalogue older than the last one read from the same location, or the same revision with
   other content, is refused, and one that cannot be fetched is logged and the last good one
   kept. No catalogue at all: no update.

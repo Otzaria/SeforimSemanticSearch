@@ -152,7 +152,7 @@ mod with_fixture {
             serde_json::to_string_pretty(&identity_b).unwrap(),
         )
         .unwrap();
-        let base_b = "https://github.com/Otzaria/otzaria-semantic-search/releases/download/model-b";
+        let base_b = "https://github.com/Otzaria/SeforimSemanticSearch/releases/download/model-b";
         fixture::serve_model(&fixture.github, &graph_b, base_b);
         let b = fixture.for_model(&out_b, &graph_b, "vectors-test-b-");
         b.publish_base(fixture::LIBRARY_VERSION);
@@ -239,6 +239,58 @@ mod with_fixture {
         let log = fixture.github.log();
         assert!(!log.iter().any(|l| l.ends_with(graph)), "{log:?}");
         assert!(log.iter().any(|l| l.ends_with("/LICENSE")), "{log:?}");
+    }
+
+    /// The catalogue moves the model from the archived repository to this one: the files
+    /// already downloaded are kept, and an installed model is not asked for again.
+    #[test]
+    fn a_moved_model_address_downloads_nothing_again() {
+        const ARCHIVED: &str =
+            "https://github.com/Otzaria/otzaria-semantic-search/releases/download/model-test";
+        let scratch = Scratch::new("moved");
+        let fixture = fixture::write(&scratch.0.join("fixture"));
+        let vectors = scratch.0.join("vectors");
+        let serve = |revision, base| {
+            let (graph, prefix) = (&fixture.model_path, fixture::PREFIX);
+            let profile = fixture::profile("test-p64", "Test", graph, base, prefix);
+            fixture::serve_catalogue(&fixture.github, revision, "test-p64", &[profile]);
+        };
+        let model_requests = || {
+            let mut log = fixture.github.log();
+            log.retain(|l| l.contains("/model-test/"));
+            log
+        };
+
+        // The first download stops at the licence, the last of the model's files.
+        fixture::serve_model(&fixture.github, &fixture.model_path, ARCHIVED);
+        fixture.github.remove(&format!("{ARCHIVED}/LICENSE"));
+        serve(1, ARCHIVED);
+        assert!(run(&request(&vectors, &fixture)).is_err());
+        assert!(models(&vectors).is_empty());
+
+        serve(2, fixture::MODEL_BASE);
+        fixture.github.clear_log();
+        let outcome = run(&request(&vectors, &fixture)).unwrap();
+        assert!(outcome.model.unwrap().downloaded);
+        let licence = format!("GET {}/LICENSE", &fixture::MODEL_BASE["https://".len()..]);
+        assert_eq!(model_requests(), [licence]);
+
+        // Installed, then moved: the next library version updates, and the set opens.
+        serve(3, ARCHIVED);
+        fixture.publish_base(31);
+        fixture.publish_delta(30, 31);
+        fixture.github.clear_log();
+        let next = UpdateRequest {
+            library_version: 31,
+            ..request(&vectors, &fixture)
+        };
+        let outcome = run(&next).unwrap();
+        assert_eq!(outcome.to, Some(31));
+        assert!(!outcome.model.unwrap().downloaded);
+        assert!(model_requests().is_empty(), "{:?}", model_requests());
+        assert_eq!(models(&vectors), [checksum(&fixture.model_path)]);
+        let engine = Engine::open(OpenRequest::new(&vectors)).unwrap();
+        assert_eq!(answers(&engine), (1, 2));
     }
 
     /// A cancel while the base downloads leaves nothing installed and nothing half written.
