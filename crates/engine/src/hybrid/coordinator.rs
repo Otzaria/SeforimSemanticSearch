@@ -4801,7 +4801,7 @@ mod tests {
                 let line = u64::from(n);
                 let again = (n % 3 == 0).then_some((n, line, ALIAS_WINDOW));
                 let own = (n % 3 != 0).then_some((n, line, (n % 2) as u8));
-                let better = (n >= 5 && n % 3 == 2).then_some((n, line - 5, 0));
+                let better = (n >= 5 && n % 3 == 2).then(|| (n, line - 5, 0));
                 let late = (n >= 18).then_some((n, line + 22, 0));
                 [again, own, better, late].into_iter().flatten()
             })
