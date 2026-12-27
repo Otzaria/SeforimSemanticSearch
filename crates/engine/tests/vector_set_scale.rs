@@ -1,12 +1,12 @@
 //! The vector store at library scale, measured: a synthetic set of N unit vectors with the
-//! library's shape, installed, opened, scanned, extended by a delta and compacted.
+//! library's shape, installed, opened, scanned and extended by a delta.
 //!
 //! ```text
 //! OTZARIA_SCALE_N=6400000 OTZARIA_SCALE_DIR=/somewhere/with/2GB \
 //!     cargo test --release --test vector_set_scale -- --ignored --nocapture
 //! ```
 //!
-//! `#[ignore]`d: at the library's size it writes about 1.8 GB twice and takes minutes. The
+//! `#[ignore]`d: at the library's size it writes about 1.8 GB and takes minutes. The
 //! shape is the v30 library's, scaled to N: 7,765 books, 6% of records an extra occurrence
 //! of a key another record already has, and a delta of about 6% new keys — new books and new
 //! lines in old ones — with 2% of its records foreign and 1.5% of the old keys tombstoned.
@@ -21,8 +21,8 @@ use otzaria_semantic_search::semantic::oxv::scan::ScanRequest;
 use otzaria_semantic_search::semantic::oxv::writer::{SegmentBuilder, SegmentSpec};
 use otzaria_semantic_search::semantic::resolve::BookSet;
 use otzaria_semantic_search::semantic::segment_set::{
-    compact, install_package, CompactionPolicy, InstallExpectation, InstallSource, ReleaseManifest,
-    SegmentSet, STORE_BACKEND_ID,
+    install_package, InstallExpectation, InstallSource, ReleaseManifest, SegmentSet,
+    STORE_BACKEND_ID,
 };
 use otzaria_semantic_search::semantic::versioning::{
     EmbeddingWorker, IndexVersion, ModelIdentity, ModelPackage, StoreIdentity, TextIdentity,
@@ -228,7 +228,7 @@ fn install(dir: &Path, segment: &Path, manifest: &ReleaseManifest) -> Duration {
 
 #[test]
 #[ignore = "writes gigabytes at library scale; set OTZARIA_SCALE_N and OTZARIA_SCALE_DIR"]
-fn a_library_scale_set_installs_scans_applies_and_compacts() {
+fn a_library_scale_set_installs_scans_and_applies() {
     let n = env("OTZARIA_SCALE_N", 200_000);
     let threads = env(
         "OTZARIA_SCALE_THREADS",
@@ -402,30 +402,5 @@ fn a_library_scale_set_installs_scans_applies_and_compacts() {
     );
     drop(set);
 
-    let started = Instant::now();
-    let report = compact(
-        &dir,
-        &CompactionPolicy {
-            force: true,
-            ..CompactionPolicy::default()
-        },
-        None,
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    println!(
-        "compaction: {:.2?}, {} → {} slots, {:.3} → {:.3} GB",
-        started.elapsed(),
-        report.slots_before,
-        report.slots_after,
-        report.bytes_before as f64 / 1e9,
-        report.bytes_after as f64 / 1e9
-    );
-    let set = SegmentSet::open(&dir).unwrap();
-    println!(
-        "after compaction: warm scan, {threads} threads: {:.2?}",
-        measure(&set, threads, None)
-    );
-    drop(set);
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -21,9 +21,9 @@ vectors (S3).
 ## What is tangled today (from the code)
 
 - **Hit to line.** A scan returns a key and records `(book, hint)`: where the text was when the
-  vectors were built. The engine asks its host to turn them into live lines through two ports,
-  `CandidateResolver` and `LiveKeySource` (`crates/engine/src/semantic/resolve.rs`). Today
-  the Tantivy plugin implements them (`semantic_resolver.rs`, 4,814 lines; `semantic_moves.rs`)
+  vectors were built. The engine asks its host to turn them into live lines through a port,
+  `CandidateResolver` (`crates/engine/src/semantic/resolve.rs`). Today
+  the Tantivy plugin implements it (`semantic_resolver.rs`, 4,814 lines; `semantic_moves.rs`)
   over a FAST column `chunkKey` (a line's first-window key, 64 bits) that **every** lexical
   indexing computes and stores. No lexical query reads that column.
 - **Server build.** The vector plan is read from the Tantivy release index

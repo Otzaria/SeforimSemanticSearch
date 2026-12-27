@@ -1107,7 +1107,6 @@ impl Engine {
             min_free_space_factor: policy
                 .min_free_space_factor
                 .unwrap_or(default.min_free_space_factor),
-            refresh_hints: false,
             force: policy.force.unwrap_or(default.force),
         };
         let report = keyed_set::compact(

@@ -1127,3 +1127,156 @@ fn a_retrain_without_room_is_refused_unless_it_is_already_applied() {
     set_available_for_tests(None);
     assert!(again.unwrap().already_applied);
 }
+
+/// Two bases, `PREVIOUS` naming the first; and the lines of both.
+fn two_bases(dir: &TempDir) -> (PathBuf, Lines) {
+    let (set_dir, _, lines) = a_base(dir);
+    let next = release(dir, 31, None, &(1..=40).collect::<Vec<_>>(), None);
+    install_release(&set_dir, &next).unwrap();
+    assert!(set_dir.join(PREVIOUS).exists());
+    (set_dir, lines)
+}
+
+/// The generation directories and the index files on disk.
+fn kept(set_dir: &Path) -> (usize, usize) {
+    let count = |dir: &Path, wanted: &dyn Fn(&str) -> bool| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| wanted(&entry.file_name().to_string_lossy()))
+            .count()
+    };
+    (
+        count(set_dir, &|name| name.starts_with("gen-")),
+        count(&set_dir.join(SEGMENTS_DIR), &|name| {
+            name.ends_with(".faiss")
+        }),
+    )
+}
+
+fn answers(set: &KeyedSet) -> Vec<(ChunkKey, f32)> {
+    search(set, 7, None)
+        .iter()
+        .map(|hit| (hit.key, hit.score))
+        .collect()
+}
+
+#[test]
+fn retiring_previous_frees_the_old_set_and_the_live_one_answers_alike() {
+    let dir = TempDir::new("keyed_retire");
+    let (set_dir, lines) = two_bases(&dir);
+    let set = open(&set_dir, &lines);
+    let (opened, before) = (set.opened_generation(), answers(&set));
+    drop(set);
+    assert_eq!(kept(&set_dir), (2, 2));
+
+    let retire = || retire_previous(&set_dir, Some(&opened), &CancellationToken::new()).unwrap();
+    let report = retire();
+    assert_eq!(
+        (report.generation, report.retired, report.retired_generation),
+        (2, true, Some(1))
+    );
+    assert!(!set_dir.join(PREVIOUS).exists());
+    assert_eq!(kept(&set_dir), (1, 1));
+    let set = open(&set_dir, &lines);
+    assert!(!set.info().recovered_from_previous);
+    assert_eq!(answers(&set), before);
+    drop(set);
+    // Nothing is left to give up, and nothing is opened to say so.
+    std::fs::remove_dir_all(set_dir.join(SEGMENTS_DIR)).unwrap();
+    let again = retire();
+    assert_eq!((again.retired, again.retired_generation), (false, None));
+}
+
+/// After a delta, `PREVIOUS`'s generation shares the base with `CURRENT`'s: the base stays.
+#[test]
+fn retiring_previous_after_a_delta_keeps_the_indexes_current_uses() {
+    let dir = TempDir::new("keyed_retire_delta");
+    let (set_dir, _, _) = a_base(&dir);
+    let set = KeyedSet::open(&set_dir).unwrap();
+    let delta = release(&dir, 31, Some(30), &[41], Some(set.layout(0)));
+    drop(set);
+    install_release(&set_dir, &delta).unwrap();
+    assert!(
+        retire_previous(&set_dir, None, &CancellationToken::new())
+            .unwrap()
+            .retired
+    );
+    assert_eq!(kept(&set_dir), (1, 2));
+    assert_eq!(KeyedSet::open(&set_dir).unwrap().library_version(), 31);
+}
+
+/// Another session's generation, a cancel, another holder of the lock, and a `CURRENT` that
+/// does not open: each keeps the fallback.
+#[test]
+fn a_retirement_that_may_not_run_keeps_the_fallback() {
+    let dir = TempDir::new("keyed_retire_refused");
+    let (set_dir, _) = two_bases(&dir);
+    let kept_previous = || {
+        assert!(set_dir.join(PREVIOUS).exists());
+        assert_eq!(kept(&set_dir), (2, 2));
+    };
+    let old = OpenedGeneration::of(read_pointer(&set_dir, PREVIOUS).unwrap().unwrap());
+    let stale = retire_previous(&set_dir, Some(&old), &CancellationToken::new()).unwrap();
+    assert_eq!((stale.generation, stale.retired), (2, false));
+    kept_previous();
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        retire_previous(&set_dir, None, &cancel),
+        Err(SemanticSearchError::Cancelled)
+    ));
+    kept_previous();
+
+    let held = SetLock::take(&set_dir).unwrap();
+    match retire_previous(&set_dir, None, &CancellationToken::new()) {
+        Err(SemanticSearchError::Artifact(ArtifactError::Io { source, .. })) => {
+            assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock)
+        }
+        other => panic!("a locked set must refuse a retirement, got {other:?}"),
+    }
+    drop(held);
+    kept_previous();
+
+    let set = KeyedSet::open(&set_dir).unwrap();
+    let index = set_dir.join(&set.document.segments[0].index.file);
+    drop(set);
+    let bytes = std::fs::read(&index).unwrap();
+    std::fs::write(&index, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(retire_previous(&set_dir, None, &CancellationToken::new()).is_err());
+    kept_previous();
+    let set = KeyedSet::open(&set_dir).unwrap();
+    assert!(set.info().recovered_from_previous);
+    assert_eq!(set.library_version(), 30);
+}
+
+/// A crash after `PREVIOUS` is gone and before anything is collected: the next open serves
+/// `CURRENT` and collects the rest.
+#[test]
+fn a_crash_while_retiring_leaves_a_set_that_opens() {
+    let dir = TempDir::new("keyed_retire_crash");
+    let (set_dir, _) = two_bases(&dir);
+    CRASH_AT.with(|crash| crash.set(Some(Step::PreviousRetired)));
+    let crashed = retire_previous(&set_dir, None, &CancellationToken::new());
+    CRASH_AT.with(|crash| crash.set(None));
+    assert!(crashed.is_err());
+    assert!(!set_dir.join(PREVIOUS).exists());
+    assert_eq!(kept(&set_dir), (2, 2), "not collected");
+    let set = KeyedSet::open(&set_dir).unwrap();
+    assert!(!set.info().recovered_from_previous);
+    assert_eq!(set.library_version(), 31);
+    assert_eq!(kept(&set_dir), (1, 1));
+}
+
+/// A `PREVIOUS` that does not read is no fallback: it goes like one that does.
+#[test]
+fn an_unreadable_previous_is_retired_too() {
+    let dir = TempDir::new("keyed_retire_unreadable");
+    let (set_dir, _) = two_bases(&dir);
+    std::fs::write(set_dir.join(PREVIOUS), b"damaged").unwrap();
+    let report = retire_previous(&set_dir, None, &CancellationToken::new()).unwrap();
+    assert_eq!((report.retired, report.retired_generation), (true, None));
+    assert!(!set_dir.join(PREVIOUS).exists());
+    assert_eq!(kept(&set_dir), (1, 1));
+}
