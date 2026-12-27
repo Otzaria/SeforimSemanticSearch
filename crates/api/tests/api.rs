@@ -2794,6 +2794,35 @@ mod with_fixture {
         }
     }
 
+    /// The engine's resolver, with every line of a book its line 0: a line of many windows.
+    struct OneLine(std::sync::Arc<dyn resolver::CandidateResolver>);
+
+    impl resolver::CandidateResolver for OneLine {
+        fn generation(&self) -> u64 {
+            self.0.generation() ^ 4
+        }
+
+        fn admissible_books(
+            &self,
+            filters: Option<&resolver::SearchFilters>,
+        ) -> std::result::Result<Option<resolver::BookSet>, resolver::ResolveError> {
+            self.0.admissible_books(filters)
+        }
+
+        fn resolve(
+            &self,
+            hits: &[resolver::VectorHit],
+            filters: Option<&resolver::SearchFilters>,
+            cancel: &CancellationToken,
+        ) -> std::result::Result<Vec<resolver::ResolvedLine>, resolver::ResolveError> {
+            let mut lines = self.0.resolve(hits, filters, cancel)?;
+            for line in &mut lines {
+                (line.segment, line.line_id) = (0, 0);
+            }
+            Ok(lines)
+        }
+    }
+
     /// Lines a host inserted at the start of book 1 (more than the book has: no line of the
     /// set is at a shifted place).
     const SHIFT: u64 = 100;
@@ -3145,6 +3174,55 @@ mod with_fixture {
         engine.set_resolver(None);
     }
 
+    /// A page says whether the set has hits past its own: from the hits, not the lines, and for a
+    /// keyed page whether it took all the pool holds.
+    #[test]
+    fn a_page_says_whether_the_set_has_more() {
+        let (_scratch, _fixture, _vectors, engine) = installed("has-more");
+        // Books 1 and 2 have five lines, here one to the resolver: five hits, a line a book.
+        engine.set_resolver(Some(std::sync::Arc::new(
+            |inner: std::sync::Arc<dyn resolver::CandidateResolver>| {
+                std::sync::Arc::new(OneLine(inner))
+                    as std::sync::Arc<dyn resolver::CandidateResolver>
+            },
+        )));
+        let request = |k| HybridRequest {
+            k,
+            books: Some(vec![1, 2]),
+            mode: HybridMode::Semantic,
+            ranking: Some(RankingProfile {
+                candidate_window_multiplier: 1.0,
+                ..RankingProfile::default()
+            }),
+            ..HybridRequest::new(fixture::LINES[1].1)
+        };
+        for (k, more) in [(4, true), (6, false)] {
+            let result = engine.hybrid_search(&request(k), &[], &never()).unwrap();
+            assert_eq!(result.semantic_more, more, "{k}");
+            assert!(result.total <= 2, "{}", result.total);
+        }
+        let mut pool = SemanticPool::new(100);
+        let mut page = |k, keyed: bool| {
+            let keys: &mut TextKeys<'_, String> = &mut |lines| Ok(vec![0; lines.len()]);
+            engine
+                .hybrid_search_pooled(
+                    &request(k),
+                    || Ok(Vec::new()),
+                    None,
+                    &mut pool,
+                    keyed.then_some(keys),
+                    &never(),
+                )
+                .unwrap()
+                .unwrap()
+                .semantic_more
+        };
+        assert!(page(4, true));
+        assert!(!page(5, true), "it took all five");
+        assert!(!page(4, false), "it fused all the pool holds");
+        engine.set_resolver(None);
+    }
+
     /// Rank fusion leaves out the lines below its threshold, so their texts are not asked for; a
     /// semantic-only search ranks them, and asks.
     #[test]
@@ -3185,6 +3263,22 @@ mod with_fixture {
         let (related, _) = search(&request(HybridMode::Hybrid, between));
         assert!((1..every).contains(&related), "{related} of {every}");
         assert_eq!(search(&request(HybridMode::Semantic, between)).0, every);
+
+        // Three hits of five, the third unrelated: what is left is too, so there is no more.
+        let first = |mode, semantic_threshold| {
+            let mut request = request(mode, semantic_threshold);
+            request.k = 3;
+            request
+                .ranking
+                .as_mut()
+                .unwrap()
+                .candidate_window_multiplier = 1.0;
+            engine.hybrid_search(&request, &[], &never()).unwrap()
+        };
+        assert!(first(HybridMode::Hybrid, 0.0).semantic_more);
+        let after_two = ((scores[1] + scores[2]) / 2.0 + 1.0) / 2.0;
+        assert!(!first(HybridMode::Hybrid, after_two).semantic_more);
+        assert!(first(HybridMode::Semantic, after_two).semantic_more);
     }
 
     /// The books a request names get their bonuses, whichever side found the line, in a ranking

@@ -194,6 +194,7 @@ mod tests {
             group_count: None,
             search_mode: SearchMode::LexicalOnly,
             semantic_available: false,
+            semantic_more: false,
             fallback_reason: None,
             latency_ms: 0,
             confidence: None,

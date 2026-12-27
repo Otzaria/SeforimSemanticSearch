@@ -674,6 +674,11 @@ pub struct HybridSearchResult {
     /// engine configured, model not loaded, index incompatible, or a failure
     /// mid-query.
     pub semantic_available: bool,
+    /// Whether the semantic index has hits past the candidates taken here that a wider search
+    /// would fuse. Not to be read from [`Self::total_count`]: that counts lines, and a line of
+    /// several windows takes several of the hits a search asks for.
+    #[serde(default)]
+    pub semantic_more: bool,
     /// Why the semantic path was skipped or failed, when it was.
     ///
     /// Graceful degradation to BM25 is a design requirement, but a silent

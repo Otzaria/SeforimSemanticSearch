@@ -53,7 +53,7 @@ use crate::telemetry::SearchTelemetry;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Upper bound on semantic candidates fetched for one query.
 ///
@@ -415,7 +415,11 @@ impl SemanticSide {
                 // Each hit is one line.
                 let candidates = engine.search_vector(query_vector, top_k, filters, cancel)?;
                 let hits = (0..count_u32(candidates.len())).collect();
-                return Ok(Found::new(candidates, hits));
+                let scores = candidates.iter().map(|c| c.similarity_score).collect();
+                return Ok(Found {
+                    scores,
+                    ..Found::new(candidates, hits)
+                });
             }
             Self::Official(index) => index,
         };
@@ -449,7 +453,8 @@ impl SemanticSide {
         let resolve_started = std::time::Instant::now();
         let lines = resolver.resolve(&hits, filters, cancel)?;
         telemetry.resolve_ms = Some(resolve_started.elapsed().as_millis() as u64);
-        let (found, unresolved) = candidates_of(&hits, lines, alias_penalty);
+        let (mut found, unresolved) = candidates_of(&hits, lines, alias_penalty);
+        found.scores = hits.iter().map(|hit| hit.score).collect();
         telemetry.semantic_unresolved = unresolved;
         Ok(found)
     }
@@ -525,8 +530,11 @@ struct Found {
     main: usize,
     /// The place of each candidate after the main ones in the foundational query's own list.
     places: Vec<u32>,
-    /// The rest of that list, which the main query had: its place, hit and candidate.
-    shared: Vec<(u32, u32, SemanticCandidate)>,
+    /// The rest of that list, which the main query had: its place, hit and candidate. Only
+    /// [`Self::window`] reads it, so a copy of the whole shares it.
+    shared: Arc<Vec<(u32, u32, SemanticCandidate)>>,
+    /// Each main hit's score, best first: no line of a later hit scores more.
+    scores: Arc<[f32]>,
 }
 
 impl Found {
@@ -550,6 +558,7 @@ impl Found {
                 .map(|extra| seen.insert(line_of(extra)))
                 .collect()
         };
+        let mut shared = Vec::new();
         let listed = extras.candidates.into_iter().zip(extras.hits).zip(new);
         for (place, ((extra, hit), new)) in (0u32..).zip(listed) {
             if new {
@@ -557,9 +566,10 @@ impl Found {
                 self.hits.push(hit);
                 self.places.push(place);
             } else {
-                self.shared.push((place, hit, extra));
+                shared.push((place, hit, extra));
             }
         }
+        self.shared = Arc::new(shared);
         count_u32(self.places.len())
     }
 
@@ -596,6 +606,7 @@ impl Found {
             .map(|(_, hit, extra)| (extra.clone(), hit))
             .unzip();
         window.append(Self::new(extras, hits));
+        window.scores = self.scores.clone();
         window
     }
 }
@@ -720,6 +731,8 @@ pub struct PreparedSemantic {
     top_k: u32,
     semantic_hits: u32,
     foundational: FoundationalScan,
+    /// These are all the hits there are: both queries ran out, and nothing of them was cut.
+    ran_out: bool,
 }
 
 impl PreparedSemantic {
@@ -750,9 +763,22 @@ impl PreparedSemantic {
 
     /// No deeper search would scan more: its candidates are at the cap, or both queries ran out.
     pub fn is_whole(&self) -> bool {
-        let FoundationalScan { top_k, hits } = self.foundational;
-        self.top_k as usize >= MAX_SEMANTIC_CANDIDATES
-            || (self.semantic_hits < self.top_k && (top_k == 0 || hits < top_k))
+        self.top_k as usize >= MAX_SEMANTIC_CANDIDATES || self.ran_out
+    }
+
+    /// Whether the set has hits past these that the fusion would take. A count of lines does not
+    /// say so: a line of several windows takes several hits.
+    pub fn has_more(&self) -> bool {
+        if !self.semantic.healthy || self.ran_out {
+            return false;
+        }
+        // Best first: past a hit the fusion leaves out it leaves out all.
+        let last = (self.semantic_hits as usize)
+            .checked_sub(1)
+            .and_then(|at| self.semantic.found.scores.get(at));
+        last.is_none_or(|&score| {
+            !leaves_out(&self.setup.ranking_profile, self.setup.requested, score)
+        })
     }
 
     /// The lines found, `(book key, line index)`, in the order fusion takes them, without those
@@ -1057,6 +1083,7 @@ impl HybridCoordinator {
             top_k: count_u32(top_k),
             semantic_hits: 0,
             foundational: FoundationalScan::default(),
+            ran_out: false,
         })
     }
 
@@ -1096,6 +1123,9 @@ impl HybridCoordinator {
                 top_k: base,
                 hits: prepared.foundational.hits.min(base),
             },
+            ran_out: prepared.ran_out
+                && prepared.semantic_hits <= top_k
+                && prepared.foundational.hits <= base,
         }
     }
 
@@ -1454,13 +1484,18 @@ impl HybridCoordinator {
             }
         };
 
+        let top_k = count_u32(top_k);
+        let ran_out = semantic.healthy
+            && semantic_hits < top_k
+            && (foundational.top_k == 0 || foundational.hits < foundational.top_k);
         Ok(PreparedSemantic {
             setup,
             semantic,
             fresh_embedding,
-            top_k: count_u32(top_k),
+            top_k,
             semantic_hits,
             foundational,
+            ran_out,
         })
     }
 
@@ -1476,6 +1511,7 @@ impl HybridCoordinator {
         // Fusion is cheap next to the scan behind it, but its result would only be thrown
         // away.
         cancel.checkpoint()?;
+        let semantic_more = prepared.has_more();
         let PreparedSemantic {
             setup,
             semantic,
@@ -1607,6 +1643,7 @@ impl HybridCoordinator {
             group_count,
             search_mode: mode,
             semantic_available: semantic.healthy,
+            semantic_more,
             fallback_reason: semantic.failure,
             latency_ms,
             confidence,

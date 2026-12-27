@@ -311,6 +311,10 @@ pub struct HybridResult {
     /// `fallback_reason` says why, or the search did not ask it
     /// ([`Self::semantic_skipped`]).
     pub semantic_available: bool,
+    /// Whether the set has hits past the ones taken for this page that a page further on would
+    /// rank. `total` cannot say so: it counts lines, and a long line takes several hits.
+    #[serde(default)]
+    pub semantic_more: bool,
     /// Why the semantic side could not serve it, when it could not.
     pub fallback_reason: Option<String>,
     /// The set generation searched; 0 with no set.
@@ -447,6 +451,7 @@ fn run(
                     group_count: None,
                     mode: HybridMode::Semantic,
                     semantic_available: true,
+                    semantic_more: false,
                     fallback_reason: None,
                     generation: generation(),
                     latency_ms: 0,
@@ -747,6 +752,7 @@ fn finish(result: &HybridSearchResult, generation: u64) -> HybridResult {
         group_count: result.group_count,
         mode: result.search_mode.into(),
         semantic_available: result.semantic_available,
+        semantic_more: result.semantic_more,
         fallback_reason: result.fallback_reason.clone(),
         generation,
         latency_ms: result.latency_ms,
