@@ -517,7 +517,7 @@ struct Held {
     search: HybridRequest,
     generation: u64,
     resolver: u64,
-    /// The last rank a page may reach.
+    /// The last rank a page may reach; past any when no deeper scan would find more.
     reach: usize,
     prepared: PreparedSemantic,
 }
@@ -525,8 +525,9 @@ struct Held {
 /// The host's identical-text keys of the lines the semantic side found, `(book_id,
 /// line_index)`: one key a line, in order, 0 for none. For a host that keys its own lines
 /// ([`LexicalHit::line_hash`]) by their texts: a stored line's window-0 vector key is not a key
-/// of its text when the line is short, as that window holds its neighbours' text too. An error
-/// is the host's own, and ends the search.
+/// of its text when the line is short, as that window holds its neighbours' text too. Lines the
+/// fusion leaves out (rank fusion, below the ranking's `semantic_threshold`) are not asked for.
+/// An error is the host's own, and ends the search.
 pub type TextKeys<'a, E> = dyn FnMut(&[(u64, u64)]) -> std::result::Result<Vec<u64>, E> + 'a;
 
 /// `request` without what only the fusion reads.
@@ -550,13 +551,19 @@ impl SemanticPool {
         }
     }
 
+    /// Makes the next scan reach `depth` ranks. What is held stays, and serves the pages it
+    /// reaches: all of them when a deeper scan would find no more.
+    pub fn set_depth(&mut self, depth: usize) {
+        self.depth = depth.min(MAX_K);
+    }
+
     /// The held half, when it is this search's and reaches its page.
     fn held(
         &self,
         request: &HybridRequest,
         generation: u64,
         resolver: u64,
-    ) -> Option<PreparedSemantic> {
+    ) -> Option<&PreparedSemantic> {
         self.held
             .as_ref()
             .filter(|held| {
@@ -564,7 +571,7 @@ impl SemanticPool {
                     && request.offset + request.k <= held.reach
                     && held.search == search_of(request)
             })
-            .map(|held| held.prepared.again())
+            .map(|held| &held.prepared)
     }
 }
 
@@ -574,10 +581,10 @@ impl SemanticPool {
 /// `text_keys` keys the semantic lines once both sides are in, and after the pool has them.
 /// `generation`: the set's, final once the semantic side has scanned.
 #[allow(clippy::too_many_arguments)]
-fn run_parallel<E>(
+fn run_parallel<E, L: AsRef<[LexicalHit]>>(
     coordinator: &HybridCoordinator,
     request: &HybridRequest,
-    lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
+    lexical: impl FnOnce() -> std::result::Result<L, E>,
     resolver: &dyn CandidateResolver,
     generation: &dyn Fn() -> u64,
     pool: Option<&mut SemanticPool>,
@@ -600,12 +607,15 @@ fn run_parallel<E>(
         return Ok(run(
             coordinator,
             request,
-            &hits,
+            hits.as_ref(),
             resolver,
             generation,
             cancel,
         ));
     }
+    // With text keys, the pool gives the fusion this page's share of what it holds, so only its
+    // lines are keyed.
+    let keyed = text_keys.is_some();
     let fuse = |hits: &[LexicalHit],
                 mut prepared: PreparedSemantic|
      -> std::result::Result<Result<HybridResult>, E> {
@@ -637,7 +647,12 @@ fn run_parallel<E>(
         .as_ref()
         .and_then(|pool| pool.held(request, generation(), resolved_by))
     {
-        return fuse(&lexical()?, prepared);
+        let prepared = if keyed {
+            coordinator.window(prepared, &params)
+        } else {
+            prepared.clone()
+        };
+        return fuse(lexical()?.as_ref(), prepared.again());
     }
     // What the scan is for: the page, or as far as the pool is to hold.
     let mut scan = params.clone();
@@ -671,16 +686,22 @@ fn run_parallel<E>(
         Ok(prepared) => prepared,
         Err(e) => return Ok(Err(e)),
     };
-    if let Some(pool) = pool {
-        pool.held = prepared.is_complete().then(|| Held {
-            search: search_of(request),
-            generation: generation(),
-            resolver: resolver.generation(),
-            reach,
-            prepared: prepared.again(),
-        });
-    }
-    fuse(&hits, prepared)
+    let Some(pool) = pool else {
+        return fuse(hits.as_ref(), prepared);
+    };
+    let ours = if keyed {
+        coordinator.window(&prepared, &params)
+    } else {
+        prepared.clone()
+    };
+    pool.held = prepared.is_complete().then(|| Held {
+        search: search_of(request),
+        generation: generation(),
+        resolver: resolver.generation(),
+        reach: if prepared.is_whole() { MAX_K } else { reach },
+        prepared: prepared.again(),
+    });
+    fuse(hits.as_ref(), ours)
 }
 
 /// The window of the occurrence fusion scored `item` by, when it took one from the semantic side.
@@ -826,11 +847,14 @@ impl Engine {
     /// page: see [`SemanticPool`]. `total` counts the pool's whole depth from the first page.
     /// `text_keys` (when given) keys the semantic lines for the duplicate penalty and
     /// identical-text grouping: see [`TextKeys`]. It is called on this thread, once, before the
-    /// fusion; when it fails, the pool still has the scan for the same search asked again.
-    pub fn hybrid_search_pooled<E>(
+    /// fusion; when it fails, the pool still has the scan for the same search asked again. With it
+    /// a page fuses (and `total` counts) only what a scan for that page alone finds, so no line
+    /// of the pool past it is keyed. `lexical` may give lines the host keeps (an `Arc<[_]>`), so
+    /// that asking again reads none twice.
+    pub fn hybrid_search_pooled<E, L: AsRef<[LexicalHit]>>(
         &self,
         request: &HybridRequest,
-        lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
+        lexical: impl FnOnce() -> std::result::Result<L, E>,
         hook: Option<&ResolverHook>,
         pool: &mut SemanticPool,
         text_keys: Option<&mut TextKeys<'_, E>>,
@@ -839,10 +863,10 @@ impl Engine {
         self.hybrid_search_in(request, lexical, hook, Some(pool), text_keys, cancel)
     }
 
-    fn hybrid_search_in<E>(
+    fn hybrid_search_in<E, L: AsRef<[LexicalHit]>>(
         &self,
         request: &HybridRequest,
-        lexical: impl FnOnce() -> std::result::Result<Vec<LexicalHit>, E>,
+        lexical: impl FnOnce() -> std::result::Result<L, E>,
         hook: Option<&ResolverHook>,
         pool: Option<&mut SemanticPool>,
         text_keys: Option<&mut TextKeys<'_, E>>,

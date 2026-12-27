@@ -304,7 +304,9 @@ order, codes in list order.
 - **Text keys, an option.** A host that keys its own lines by their texts gives
   `hybrid_search_pooled` the keys of the semantic lines too (`TextKeys`): called once, with the
   lines about to be fused, after the scan is in the pool, so a host that must read their texts
-  first asks again without another scan. Without it a line the semantic side found is keyed by its
+  first asks again without another scan. The pool gives such a page only what a scan for that page
+  finds, so only its lines are keyed however deep the pool is; lines rank fusion leaves out are not
+  asked for. Without it a line the semantic side found is keyed by its
   window-0 key, and two short lines of one text stay apart when their neighbours differ.
 - **Bonus books, an option.** A hybrid request's `ranking_books` names the books whose lines,
   whichever side found them, get the small metadata bonuses (primary source 0.03, era 0.02,

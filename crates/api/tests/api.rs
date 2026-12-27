@@ -3076,6 +3076,117 @@ mod with_fixture {
         engine.set_resolver(None);
     }
 
+    /// With text keys a page takes from the pool what a scan for it alone finds: the same
+    /// result, and the same lines to key. Past the pool's depth nothing scans again once the set
+    /// has no more to give.
+    #[test]
+    fn a_keyed_page_takes_its_own_window_of_the_pool() {
+        let (_scratch, _fixture, _vectors, engine) = installed("keyed-window");
+        let asked = Asked::default();
+        engine.set_resolver(Some(host_hook(false, &asked)));
+        let scans = || std::mem::take(&mut *asked.lock().unwrap()).len();
+        let request = |k| HybridRequest {
+            k,
+            books: Some(vec![1, 2]),
+            mode: HybridMode::Semantic,
+            grouping: Some(HybridGrouping::IdenticalText),
+            foundational_books: vec![2],
+            ranking: Some(RankingProfile {
+                candidate_window_multiplier: 1.0,
+                foundational_candidate_share: 0.5,
+                ..RankingProfile::default()
+            }),
+            ..HybridRequest::new(fixture::LINES[1].1)
+        };
+        let page = |pool: &mut SemanticPool, k| {
+            let mut lines = Vec::new();
+            let result = engine
+                .hybrid_search_pooled(
+                    &request(k),
+                    || Ok::<_, String>(Vec::new()),
+                    None,
+                    pool,
+                    Some(&mut |found: &[(u64, u64)]| {
+                        lines = found.to_vec();
+                        Ok(found.iter().map(|&(_, line)| 1 + line % 2).collect())
+                    }),
+                    &never(),
+                )
+                .unwrap()
+                .unwrap();
+            (lines, result.total, result.group_count, result.hits)
+        };
+        let alone = |k| page(&mut SemanticPool::new(0), k);
+        let one = {
+            alone(1);
+            scans()
+        };
+        let mut pool = SemanticPool::new(4);
+        for k in 1..=4 {
+            let pooled = page(&mut pool, k);
+            assert_eq!(scans(), if k == 1 { one } else { 0 }, "{k}");
+            let alone = alone(k);
+            scans();
+            assert_eq!(pooled, alone, "{k}");
+        }
+        assert!(alone(1).0.len() < alone(4).0.len());
+        scans();
+
+        pool.set_depth(8);
+        page(&mut pool, 8);
+        assert_eq!(scans(), one, "past its depth");
+        pool.set_depth(100);
+        assert_eq!(page(&mut pool, 100), page(&mut SemanticPool::new(0), 100));
+        assert_eq!(
+            scans(),
+            one,
+            "only the search alone: the pool had every line"
+        );
+        engine.set_resolver(None);
+    }
+
+    /// Rank fusion leaves out the lines below its threshold, so their texts are not asked for; a
+    /// semantic-only search ranks them, and asks.
+    #[test]
+    fn a_line_rank_fusion_leaves_out_is_not_keyed() {
+        let (_scratch, _fixture, _vectors, engine) = installed("keyed-rrf");
+        let request = |mode, semantic_threshold| HybridRequest {
+            k: 10,
+            books: Some(vec![1, 2]),
+            mode,
+            ranking: Some(RankingProfile {
+                semantic_threshold,
+                ..RankingProfile::from_profile(SearchProfile::Fast)
+            }),
+            ..HybridRequest::new(fixture::LINES[1].1)
+        };
+        let search = |request: &HybridRequest| {
+            let mut keyed = 0;
+            let result = engine
+                .hybrid_search_pooled(
+                    request,
+                    || Ok::<_, String>(Vec::new()),
+                    None,
+                    &mut SemanticPool::new(10),
+                    Some(&mut |found: &[(u64, u64)]| {
+                        keyed = found.len();
+                        Ok(vec![0; found.len()])
+                    }),
+                    &never(),
+                )
+                .unwrap()
+                .unwrap();
+            (keyed, result)
+        };
+        let (every, all) = search(&request(HybridMode::Semantic, 0.0));
+        let scores: Vec<f32> = all.hits.iter().filter_map(|h| h.semantic_score).collect();
+        // Between the best line and the worst, normalized as the ranking does.
+        let between = ((scores[0] + scores[scores.len() - 1]) / 2.0 + 1.0) / 2.0;
+        let (related, _) = search(&request(HybridMode::Hybrid, between));
+        assert!((1..every).contains(&related), "{related} of {every}");
+        assert_eq!(search(&request(HybridMode::Semantic, between)).0, every);
+    }
+
     /// The books a request names get their bonuses, whichever side found the line, in a ranking
     /// that gives them; without names, or in another ranking, no line does.
     #[test]

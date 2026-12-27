@@ -198,8 +198,10 @@ pub trait CandidateResolver: Send + Sync {
     ) -> Result<Option<BookSet>, ResolveError>;
 
     /// The live lines that hold each hit's key, in books `filters` admits — at most a few
-    /// per hit, the best-placed first. A line two hits resolve to is returned once, for the
-    /// better-scored hit; a hit that resolves nowhere contributes nothing.
+    /// per hit, the best-placed first. A line two hits resolve to is returned for the first of
+    /// them, and for a later one only when it scores better there, so that the lines of the first
+    /// hits do not depend on how many follow; the caller takes its best. A hit that resolves
+    /// nowhere contributes nothing.
     ///
     /// A hit's lines all score alike, so the order they are returned in is the order a
     /// result list shows them: a resolver that wants a line of each book before a second

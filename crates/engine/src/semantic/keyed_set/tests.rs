@@ -1283,6 +1283,23 @@ fn retiring_previous_after_a_delta_keeps_the_indexes_current_uses() {
     assert_eq!(KeyedSet::open(&set_dir).unwrap().library_version(), 31);
 }
 
+/// A set open on the generation a retirement drops answers as before, from what it mapped.
+#[test]
+fn a_reader_of_the_retired_generation_keeps_answering() {
+    let dir = TempDir::new("keyed_retired_reader");
+    let (set_dir, _, lines) = a_base(&dir);
+    let reader = open(&set_dir, &lines);
+    let before = answers(&reader);
+    assert!(!before.is_empty());
+    let next = release(&dir, 31, None, &(1..=40).collect::<Vec<_>>(), None);
+    install_release(&set_dir, &next).unwrap();
+
+    let report = retire_previous(&set_dir, None, &CancellationToken::new()).unwrap();
+    assert_eq!(report.retired_generation, Some(reader.generation()));
+    assert!(!generation_path(&set_dir, reader.generation()).exists());
+    assert_eq!(answers(&reader), before);
+}
+
 /// Another session's generation, a cancel, another holder of the lock, and a `CURRENT` that
 /// does not open: each keeps the fallback.
 #[test]
