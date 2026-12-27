@@ -5,6 +5,15 @@ mod github;
 
 use seforim_semantic::*;
 
+/// A request an older host saved, with the thread count a search never took, still opens.
+#[test]
+fn an_open_request_with_a_thread_count_is_read() {
+    let request: OpenRequest =
+        serde_json::from_str(r#"{"vectors_dir": "/sets/v", "scan_threads": 4}"#).unwrap();
+    assert_eq!(request.vectors_dir, std::path::Path::new("/sets/v"));
+    assert_eq!(request.onnx_runtime, None);
+}
+
 #[test]
 fn errors_name_the_problem() {
     let missing = Engine::open(OpenRequest::new("/nonexistent/vectors"))
@@ -2980,6 +2989,7 @@ mod with_fixture {
                     || Ok::<_, String>(Vec::new()),
                     None,
                     &mut pool,
+                    None,
                     &never(),
                 )
                 .unwrap()
@@ -3008,6 +3018,141 @@ mod with_fixture {
         page(&voted);
         assert_eq!(scans(), 0);
         engine.set_resolver(None);
+    }
+
+    /// A host that keys its lines by their texts keys the semantic side's lines too, once they
+    /// are found: they group by those keys, and a host that stops there to read the texts asks
+    /// again without another scan.
+    #[test]
+    fn a_hosts_text_keys_group_the_semantic_lines() {
+        let (_scratch, _fixture, _vectors, engine) = installed("text-keys");
+        let asked = Asked::default();
+        engine.set_resolver(Some(host_hook(false, &asked)));
+        let scans = || std::mem::take(&mut *asked.lock().unwrap()).len();
+        let request = HybridRequest {
+            k: 10,
+            books: Some(vec![1, 2]),
+            mode: HybridMode::Semantic,
+            grouping: Some(HybridGrouping::IdenticalText),
+            ..HybridRequest::new(fixture::LINES[1].1)
+        };
+        let mut pool = SemanticPool::new(10);
+        let mut search = |keys: &mut TextKeys<'_, String>| {
+            engine.hybrid_search_pooled(
+                &request,
+                || Ok(Vec::new()),
+                None,
+                &mut pool,
+                Some(keys),
+                &never(),
+            )
+        };
+        let mut wanted = Vec::new();
+        let stopped = search(&mut |lines| {
+            wanted = lines.to_vec();
+            Err("texts first".to_string())
+        });
+        assert_eq!(stopped.unwrap_err(), "texts first");
+        wanted.sort_unstable();
+        wanted.dedup();
+        assert_eq!(wanted, [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1)]);
+        assert_eq!(scans(), 1);
+
+        let key = |line: u64| 1 + line % 2;
+        let found = search(&mut |lines| Ok(lines.iter().map(|&(_, line)| key(line)).collect()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(scans(), 0, "the scan is kept");
+        assert_eq!(found.group_count, Some(2), "{:?}", found.hits);
+        for hit in &found.hits {
+            assert!(!hit.merged.is_empty());
+            assert!(hit
+                .merged
+                .iter()
+                .all(|line| key(line.line_index) == key(hit.line_index)));
+        }
+        let short = search(&mut |_| Ok(vec![1])).unwrap();
+        assert!(matches!(short, Err(Error::Invalid(_))), "{short:?}");
+        engine.set_resolver(None);
+    }
+
+    /// The books a request names get their bonuses, whichever side found the line, in a ranking
+    /// that gives them; without names, or in another ranking, no line does.
+    #[test]
+    fn ranking_books_lift_the_lines_of_the_books_they_name() {
+        let (_scratch, _fixture, _vectors, engine) = installed("ranking-books");
+        let word = |book_id| LexicalHit {
+            book_id,
+            line_index: 1,
+            score: 5.0,
+            text: String::new(),
+            section: 0,
+            line_hash: 0,
+            facets: Vec::new(),
+        };
+        let run = |mode, profile, ranking_books: RankingBooks| {
+            engine
+                .hybrid_search(
+                    &HybridRequest {
+                        k: 20,
+                        books: Some(vec![1, 2]),
+                        mode,
+                        ranking: Some(RankingProfile {
+                            duplicate_penalty: 0.0,
+                            ..RankingProfile::from_profile(profile)
+                        }),
+                        ranking_books,
+                        ..HybridRequest::new(fixture::LINES[1].1)
+                    },
+                    &[word(1), word(3)],
+                    &never(),
+                )
+                .unwrap()
+        };
+        let named = RankingBooks {
+            primary: vec![3],
+            era: vec![2, 3],
+            category: vec![2],
+        };
+        let off = run(
+            HybridMode::Lexical,
+            SearchProfile::Best,
+            RankingBooks::default(),
+        );
+        assert_eq!(places(&off), [(1, 1), (3, 1)], "equal scores");
+        let on = run(HybridMode::Lexical, SearchProfile::Best, named.clone());
+        assert_eq!(places(&on), [(3, 1), (1, 1)]);
+
+        let scores = |result: &HybridResult| {
+            result
+                .hits
+                .iter()
+                .map(|h| ((h.book_id, h.line_index), h.score))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let off = run(
+            HybridMode::Semantic,
+            SearchProfile::Best,
+            RankingBooks::default(),
+        );
+        let (before, after) = (
+            scores(&off),
+            scores(&run(
+                HybridMode::Semantic,
+                SearchProfile::Best,
+                named.clone(),
+            )),
+        );
+        assert!(before.keys().any(|line| line.0 == 2), "{before:?}");
+        for (line, score) in &before {
+            let bonus = match line.0 {
+                2 => 0.04,
+                _ => 0.0,
+            };
+            assert!((after[line] - score - bonus).abs() < 1e-5, "{line:?}");
+        }
+        let fast = |books| run(HybridMode::Semantic, SearchProfile::Fast, books).hits;
+        assert_eq!(fast(named), fast(RankingBooks::default()));
     }
 
     /// Foundational books are an option: without them the foundational query does not run

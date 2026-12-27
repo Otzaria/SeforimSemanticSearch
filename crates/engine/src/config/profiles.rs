@@ -174,6 +174,9 @@ pub struct RankingProfile {
     pub rare_term_bonus: f32,
     pub section_coverage_bonus: f32,
     pub duplicate_penalty: f32,
+    /// Whether the books a search names
+    /// ([`HybridSearchParams::bonus_books`](crate::hybrid::coordinator::HybridSearchParams::bonus_books))
+    /// get their bonuses; not under RRF.
     pub metadata_ranking_enabled: bool,
     /// How many semantic candidates to fetch per result on the page, from 1 to 10.
     pub candidate_window_multiplier: f32,

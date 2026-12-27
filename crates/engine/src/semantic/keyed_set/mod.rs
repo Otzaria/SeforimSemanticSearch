@@ -1392,15 +1392,28 @@ impl Drop for Partials {
 /// Read every byte of every index of the live generation against the SHA-256 its
 /// generation names. An index that fails is condemned by a verdict
 /// (`segments/<id>.corrupt`), so every later open passes its generation over, and the scrub
-/// returns [`VectorStoreError::Corrupted`].
+/// returns [`VectorStoreError::Corrupted`]. Bytes an install replaced between the read and the
+/// verdict are not condemned: the verdict is withdrawn and the report says
+/// [`superseded`](crate::semantic::segment_set::ScrubReport::superseded).
 pub fn scrub(
     dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<crate::semantic::segment_set::ScrubReport, SemanticSearchError> {
     let started = std::time::Instant::now();
-    let set = KeyedSet::open(dir)?;
+    // Not kept open: on Windows a mapped index could not be replaced while it is read here.
+    let (generation, segments) = {
+        let set = KeyedSet::open(dir)?;
+        (set.generation(), set.document.segments.clone())
+    };
+    let report = |bytes_checked, superseded| crate::semantic::segment_set::ScrubReport {
+        generation,
+        segments: segments.len() as u32,
+        bytes_checked,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        superseded,
+    };
     let mut bytes = 0u64;
-    for entry in &set.document.segments {
+    for entry in &segments {
         for file in std::iter::once(&entry.index).chain(entry.rotation.as_ref()) {
             let path = dir.join(&file.file);
             let sha256 = files::hash_file(&path, cancel)?;
@@ -1411,19 +1424,20 @@ pub fn scrub(
                     path.display(),
                     file.sha256
                 );
+                reached(Step::DamageRead)?;
                 files::condemn(dir, &entry.id, &sha256, &reason)?;
+                // An install after this look settles the verdict itself.
+                if files::hash_file(&path, cancel).is_ok_and(|now| now != sha256) {
+                    let index = files::hash_file(&dir.join(&entry.index.file), cancel)?;
+                    install::settle(dir, &entry.id, &index)?;
+                    return Ok(report(bytes, true));
+                }
                 log::error!("Scrub of {}: {reason}", dir.display());
                 return Err(corrupted(reason).into());
             }
         }
     }
-    Ok(crate::semantic::segment_set::ScrubReport {
-        generation: set.generation(),
-        segments: set.segments.len() as u32,
-        bytes_checked: bytes,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        superseded: false,
-    })
+    Ok(report(bytes, false))
 }
 
 /// Give up the fallback: drop `PREVIOUS`, and what only it kept, once `CURRENT`'s generation
@@ -1436,16 +1450,18 @@ pub fn retire_previous(
     cancel: &CancellationToken,
 ) -> Result<crate::semantic::segment_set::RetireReport, SemanticSearchError> {
     cancel.checkpoint()?;
+    let no_set = || ArtifactError::MetadataUnusable {
+        path: dir.join(CURRENT).display().to_string(),
+        reason: "no vector set is installed here".to_string(),
+    };
+    // Taking the lock makes the folder.
+    if !dir.is_dir() {
+        return Err(no_set().into());
+    }
     let _lock = SetLock::take(dir)?;
     let current = match read_pointer(dir, CURRENT) {
         Ok(Some(pointer)) => pointer,
-        Ok(None) => {
-            return Err(ArtifactError::MetadataUnusable {
-                path: dir.join(CURRENT).display().to_string(),
-                reason: "no vector set is installed here".to_string(),
-            }
-            .into())
-        }
+        Ok(None) => return Err(no_set().into()),
         Err(fault) => return Err(no_pointer(dir, fault)),
     };
     let previous = read_pointer(dir, PREVIOUS);

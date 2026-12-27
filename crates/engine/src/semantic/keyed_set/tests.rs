@@ -5,7 +5,7 @@ use crate::semantic::ivf::fixture::{keyed_vectors, Quantizer};
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::reader::Segment as OxvSegment;
 use crate::semantic::oxv::testing::{key, spec, write_segment, Random, TempDir, TestBook};
-use crate::semantic::segment_set::install::{Step, CRASH_AT};
+use crate::semantic::segment_set::install::{Step, AT_STEP, CRASH_AT};
 use crate::semantic::segment_set::{
     InstallExpectation, ReleaseIvf, ReleaseManifest, ReleaseSegment,
 };
@@ -657,6 +657,83 @@ fn a_scrub_condemns_a_damaged_index_and_the_set_falls_back() {
     assert_eq!(set.library_version(), 30);
 }
 
+/// A set whose damage another scrub condemned and an install repaired after this one read the
+/// damaged bytes: this one's verdict does not stay on the repaired index.
+#[test]
+fn a_scrub_an_install_overtakes_condemns_nothing() {
+    let dir = TempDir::new("keyed_scrub_overtaken");
+    let (set_dir, base, _) = a_base(&dir);
+    damage(&set_dir);
+    let mut repair = Some((set_dir.clone(), base));
+    AT_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |step| {
+            if step != Step::DamageRead {
+                return;
+            }
+            let (set_dir, base) = repair.take().expect("one damaged index");
+            // On another thread, as the hook is this one's.
+            std::thread::spawn(move || {
+                assert!(scrub(&set_dir, &CancellationToken::new()).is_err());
+                install_release(&set_dir, &base).unwrap();
+            })
+            .join()
+            .unwrap();
+        }))
+    });
+    let report = scrub(&set_dir, &CancellationToken::new());
+    AT_STEP.with(|slot| *slot.borrow_mut() = None);
+    assert!(report.unwrap().superseded);
+    assert_eq!(KeyedSet::open(&set_dir).unwrap().library_version(), 30);
+    let again = scrub(&set_dir, &CancellationToken::new()).unwrap();
+    assert!(!again.superseded);
+}
+
+/// A base and a delta, compacted, are the new base: the codes of the same texts on the same
+/// quantizer, list by list and place by place, id and bytes. The delta adds texts and ships one
+/// again; the library lost others.
+#[test]
+fn a_base_and_a_delta_compacted_are_the_new_base() {
+    let dir = TempDir::new("keyed_delta_equals_base");
+    let (set_dir, _, _) = a_base(&dir);
+    let set = KeyedSet::open(&set_dir).unwrap();
+    let delta = release(&dir, 31, Some(30), &[41, 42, 9], Some(set.layout(0)));
+    // The new library's texts, in the order the catalog gives them.
+    let mut texts: Vec<u64> = (1..=42).filter(|n| n % 7 != 0).collect();
+    texts.sort_unstable_by_key(|&n| value(n));
+    let whole = release(&dir, 31, None, &texts, Some(set.layout(0)));
+    drop(set);
+    install_release(&set_dir, &delta).unwrap();
+    let lines = Lines::of(&texts.iter().map(|&n| (n, "id:1", 0)).collect::<Vec<_>>());
+    let report = compact(
+        &set_dir,
+        &forced(),
+        &TestSource(lines.clone()),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        (report.vectors_before, report.vectors_after),
+        (43, texts.len() as u64)
+    );
+
+    let compacted = open(&set_dir, &lines);
+    let compacted = compacted.layout(0);
+    let whole = IvfLayout::open(&whole.index).unwrap();
+    assert!(compacted.same_quantizer(&whole));
+    assert_eq!(compacted.nlist(), whole.nlist());
+    let slots = |layout: &IvfLayout, list: usize| -> Vec<(i64, Vec<u8>)> {
+        layout
+            .ids(list)
+            .iter()
+            .enumerate()
+            .map(|(at, id)| (id, layout.code(list, at).to_vec()))
+            .collect()
+    };
+    for list in 0..whole.nlist() {
+        assert_eq!(slots(compacted, list), slots(&whole, list), "list {list}");
+    }
+}
+
 /// The set's one index file, its bytes changed near the end.
 fn damage(set_dir: &Path) -> PathBuf {
     let set = KeyedSet::open(set_dir).unwrap();
@@ -1238,6 +1315,10 @@ fn a_retirement_that_may_not_run_keeps_the_fallback() {
     }
     drop(held);
     kept_previous();
+
+    let missing = dir.join("missing");
+    assert!(retire_previous(&missing, None, &CancellationToken::new()).is_err());
+    assert!(!missing.exists());
 
     let set = KeyedSet::open(&set_dir).unwrap();
     let index = set_dir.join(&set.document.segments[0].index.file);

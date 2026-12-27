@@ -25,6 +25,7 @@ use crate::cancellation::CancellationToken;
 use crate::config::feature_flags::FeatureFlags;
 use crate::config::profiles::{FusionStrategy, RankingProfile, SearchProfile};
 use crate::errors::{SemanticSearchError, VectorStoreError};
+use crate::hybrid::bonus_books::BonusBooks;
 use crate::hybrid::fusion::{
     best_first, normalize_bm25_adaptive, normalize_bm25_scores, normalize_semantic_with_threshold,
 };
@@ -115,6 +116,10 @@ pub struct HybridSearchParams {
     /// Invalid vectors follow the usual semantic failure path and report a
     /// [`HybridSearchResult::fallback_reason`]. `None` uses the query text's embedding.
     pub query_vector: Option<Vec<f32>>,
+    /// The books whose lines get the metadata bonuses, in a profile with
+    /// [`metadata_ranking_enabled`](RankingProfile::metadata_ranking_enabled) that does not
+    /// fuse by rank. Empty, the default: none do.
+    pub bonus_books: BonusBooks,
 }
 
 impl Default for HybridSearchParams {
@@ -129,6 +134,7 @@ impl Default for HybridSearchParams {
             feature_flags: None,
             ranking: None,
             query_vector: None,
+            bonus_books: BonusBooks::default(),
         }
     }
 }
@@ -577,7 +583,6 @@ pub struct HybridCoordinator {
     embedding_cache: crate::semantic::embedding_cache::EmbeddingCache,
     telemetry: crate::telemetry::TelemetryCollector,
     normalizer: HebrewNormalizer,
-    metadata_ranker: crate::hybrid::metadata_ranker::MetadataRanker,
 }
 
 /// What every search computes before it looks anything up.
@@ -647,6 +652,24 @@ impl PreparedSemantic {
         self.semantic.complete
     }
 
+    /// The lines found, `(book key, line index)`, in the order fusion takes them. A line found
+    /// in several windows comes once for each.
+    pub fn lines(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.semantic.candidates.iter().map(|candidate| {
+            let line = &candidate.metadata;
+            (line.source_book_key.as_str(), line.segment)
+        })
+    }
+
+    /// Gives [`Self::lines`], in order, these identical-text keys (0 = none) in place of their
+    /// `line_hash`.
+    pub fn set_line_hashes(&mut self, hashes: &[u64]) {
+        debug_assert_eq!(hashes.len(), self.semantic.candidates.len());
+        for (candidate, &hash) in self.semantic.candidates.iter_mut().zip(hashes) {
+            candidate.metadata.line_hash = hash;
+        }
+    }
+
     /// The same half for another search with the same query, starting now.
     pub fn again(&self) -> Self {
         let mut again = self.clone();
@@ -662,7 +685,7 @@ struct FusionContext<'a> {
     mode: SearchMode,
     profile: &'a RankingProfile,
     query_features: &'a QueryFeatures,
-    query_facets: &'a [String],
+    bonus_books: &'a BonusBooks,
 }
 
 impl HybridCoordinator {
@@ -692,7 +715,6 @@ impl HybridCoordinator {
             embedding_cache: crate::semantic::embedding_cache::EmbeddingCache::new(500),
             telemetry: crate::telemetry::TelemetryCollector::new(),
             normalizer: HebrewNormalizer::new(),
-            metadata_ranker: crate::hybrid::metadata_ranker::MetadataRanker::default(),
         }
     }
 
@@ -778,6 +800,7 @@ impl HybridCoordinator {
                 &lexical_candidates,
                 &setup.ranking_profile,
                 &params.feature_flags,
+                &params.bonus_books,
                 [
                     resolver.generation(),
                     semantic_guard
@@ -1324,11 +1347,6 @@ impl HybridCoordinator {
 
         let sem_len = semantic.candidates.len().min(u32::MAX as usize) as u32;
         let fusion_start = std::time::Instant::now();
-        let query_facets = params
-            .filters
-            .as_ref()
-            .and_then(|filters| filters.facets.as_deref())
-            .unwrap_or_default();
         let fused = self.fuse_candidates(
             lexical_candidates,
             semantic.candidates,
@@ -1337,7 +1355,7 @@ impl HybridCoordinator {
                 mode,
                 profile: &ranking_profile,
                 query_features: &query_features,
-                query_facets,
+                bonus_books: &params.bonus_books,
             },
         );
         let fused_count = fused.len().min(u32::MAX as usize) as u32;
@@ -1481,7 +1499,7 @@ impl HybridCoordinator {
             mode,
             profile,
             query_features,
-            query_facets,
+            bonus_books,
         } = context;
         let mut lexical_by_id: HashMap<(String, u64), (usize, LexicalCandidate)> = HashMap::new();
         for (rank, candidate) in lexical.into_iter().enumerate() {
@@ -1610,17 +1628,6 @@ impl HybridCoordinator {
             let contribution = rrf_k
                 .map(|k| 1.0 / (k as f32 + semantic_rank as f32 + 1.0))
                 .unwrap_or((1.0 - alpha) * normalized);
-            let metadata_bonus = if profile.metadata_ranking_enabled && rrf_k.is_none() {
-                self.metadata_ranker
-                    .compute_signal(
-                        &candidate.metadata.source_book_key,
-                        &candidate.metadata.facets,
-                        query_facets,
-                    )
-                    .total
-            } else {
-                0.0
-            };
 
             match fused_map.get_mut(&(candidate.metadata.source_book_key.clone(), line_id)) {
                 // Found by both engines: keep the lexical text and record both
@@ -1631,7 +1638,7 @@ impl HybridCoordinator {
                     existing.semantic_window = Some(candidate.window);
                     existing.normalized_semantic = Some(normalized);
                     existing.semantic_position = Some(position);
-                    existing.fused_score += contribution + metadata_bonus;
+                    existing.fused_score += contribution;
                     if mode == SearchMode::Hybrid && rrf_k.is_none() {
                         existing.fused_score += profile.agreement_bonus.max(0.0);
                     }
@@ -1662,7 +1669,7 @@ impl HybridCoordinator {
                             raw_semantic_score: Some(candidate.similarity_score),
                             semantic_window: Some(candidate.window),
                             normalized_semantic: Some(normalized),
-                            fused_score: contribution + metadata_bonus,
+                            fused_score: contribution,
                             semantic_position: Some(position),
                             lexical_weight: alpha,
                             semantic_weight: 1.0 - alpha,
@@ -1683,6 +1690,12 @@ impl HybridCoordinator {
             }
         }
         if rrf_k.is_none() {
+            // Whichever side found the line.
+            if profile.metadata_ranking_enabled && !bonus_books.is_empty() {
+                for candidate in &mut results {
+                    candidate.fused_score += bonus_books.bonus(&candidate.file_path);
+                }
+            }
             let phrase_bonus = if query_features.quoted_phrases.is_empty() {
                 0.0
             } else {
@@ -2000,10 +2013,6 @@ impl HybridCoordinator {
         self.embedding_cache.stats()
     }
 
-    pub fn metadata_ranker(&self) -> &crate::hybrid::metadata_ranker::MetadataRanker {
-        &self.metadata_ranker
-    }
-
     pub fn clear_query_cache(&self) {
         self.query_cache.clear();
     }
@@ -2115,6 +2124,7 @@ fn hash_search_inputs(
     lexical: &[LexicalCandidate],
     profile: &RankingProfile,
     flags: &Option<FeatureFlags>,
+    bonus_books: &BonusBooks,
     generations: [u64; 2],
 ) -> [u8; 32] {
     fn feed(hasher: &mut Sha256, bytes: &[u8]) {
@@ -2129,6 +2139,7 @@ fn hash_search_inputs(
     feed(&mut hasher, format!("{filters:?}").as_bytes());
     feed(&mut hasher, format!("{profile:?}").as_bytes());
     feed(&mut hasher, format!("{flags:?}").as_bytes());
+    feed(&mut hasher, format!("{bonus_books:?}").as_bytes());
 
     for candidate in lexical {
         feed(&mut hasher, &candidate.line_id.to_le_bytes());
@@ -3352,8 +3363,8 @@ mod tests {
     // ── ranking parameters per search ──
 
     /// The fusion exactly as it stood before its numbers became parameters: the body of
-    /// `fuse_candidates` at 1865ba0, verbatim, with `self`'s metadata ranker passed in and the
-    /// two constants it read at the values they had.
+    /// `fuse_candidates` at 1865ba0, verbatim, with the two constants it read at the
+    /// values they had.
     ///
     /// Frozen on purpose. It is what "the defaults reproduce the ranking" is measured against,
     /// so it must not follow the code it checks; a deliberate change to the default ranking —
@@ -3362,9 +3373,9 @@ mod tests {
     /// scored alike — is shown as the resolver placed it. That order, and the position it
     /// reads, are the only lines that differ from 1865ba0; every score is as it was. And
     /// another: under RRF a single-source mode scores by rank too, and only a hybrid search
-    /// drops the semantic candidates below the threshold.
+    /// drops the semantic candidates below the threshold. And a third: the metadata bonus is
+    /// gone from here, now given to the books the host names (none here).
     fn fuse_before_profile_parameters(
-        metadata_ranker: &crate::hybrid::metadata_ranker::MetadataRanker,
         lexical: Vec<LexicalCandidate>,
         semantic: Vec<SemanticCandidate>,
         context: FusionContext<'_>,
@@ -3377,7 +3388,7 @@ mod tests {
             mode,
             profile,
             query_features,
-            query_facets,
+            bonus_books: _,
         } = context;
         let mut lexical_by_id: HashMap<(String, u64), (usize, LexicalCandidate)> = HashMap::new();
         for (rank, candidate) in lexical.into_iter().enumerate() {
@@ -3502,17 +3513,6 @@ mod tests {
             let contribution = rrf_k
                 .map(|k| 1.0 / (k as f32 + semantic_rank as f32 + 1.0))
                 .unwrap_or((1.0 - alpha) * normalized);
-            let metadata_bonus = if profile.metadata_ranking_enabled && rrf_k.is_none() {
-                metadata_ranker
-                    .compute_signal(
-                        &candidate.metadata.source_book_key,
-                        &candidate.metadata.facets,
-                        query_facets,
-                    )
-                    .total
-            } else {
-                0.0
-            };
 
             match fused_map.get_mut(&(candidate.metadata.source_book_key.clone(), line_id)) {
                 // Found by both engines: keep the lexical text and record both
@@ -3523,7 +3523,7 @@ mod tests {
                     existing.semantic_window = Some(candidate.window);
                     existing.normalized_semantic = Some(normalized);
                     existing.semantic_position = Some(position);
-                    existing.fused_score += contribution + metadata_bonus;
+                    existing.fused_score += contribution;
                     if mode == SearchMode::Hybrid && rrf_k.is_none() {
                         existing.fused_score += profile.agreement_bonus.max(0.0);
                     }
@@ -3551,7 +3551,7 @@ mod tests {
                             raw_semantic_score: Some(candidate.similarity_score),
                             semantic_window: Some(candidate.window),
                             normalized_semantic: Some(normalized),
-                            fused_score: contribution + metadata_bonus,
+                            fused_score: contribution,
                             semantic_position: Some(position),
                             lexical_weight: alpha,
                             semantic_weight: 1.0 - alpha,
@@ -3912,7 +3912,7 @@ mod tests {
 
         let coordinator = HybridCoordinator::new(None);
         let features = analyze_query("שאילתה כלשהי");
-        let facets = ["/era/תנך".to_string()];
+        let books = BonusBooks::default();
         let mut checked = 0;
         for preset in [
             SearchProfile::Fast,
@@ -3940,7 +3940,7 @@ mod tests {
                                     mode,
                                     profile: &profile,
                                     query_features: &features,
-                                    query_facets: &facets,
+                                    bonus_books: &books,
                                 },
                             )
                             .into_iter()
@@ -3971,7 +3971,7 @@ mod tests {
         let berachot = "otzaria/mishna/berachot.txt";
         let profile = RankingProfile::from_profile(SearchProfile::Balanced);
         let features = analyze_query(LINE_ONE);
-        let facets: [String; 0] = [];
+        let books = BonusBooks::default();
         for (mode, alpha) in [(SearchMode::Hybrid, 0.3), (SearchMode::SemanticOnly, 0.0)] {
             let fused = coordinator.fuse_candidates(
                 vec![lexical(7, LINE_ONE, 12.0)],
@@ -3984,7 +3984,7 @@ mod tests {
                     mode,
                     profile: &profile,
                     query_features: &features,
-                    query_facets: &facets,
+                    bonus_books: &books,
                 },
             );
             let line = |book: &str| {
@@ -4009,8 +4009,8 @@ mod tests {
     /// fusion still treats as 1; a threshold that is not a number and thresholds either side
     /// of the candidates; every mode at the alphas it runs with; and candidates that reach
     /// the edges — the same line twice on either side, NaN and infinite BM25 scores, negative
-    /// and NaN cosines, line hashes shared for the duplicate penalty, facets for the metadata
-    /// bonus. And the alpha each preset asks for, for every query type.
+    /// and NaN cosines, line hashes shared for the duplicate penalty. And the
+    /// alpha each preset asks for, for every query type.
     #[test]
     fn the_default_parameters_rank_exactly_as_the_constants_did() {
         let coordinator = HybridCoordinator::new(None);
@@ -4050,7 +4050,7 @@ mod tests {
             Some(FusionStrategy::Adaptive),
         ];
         let queries = ["\"בראשית ברא\" אלקים", "בראשית ברא אלקים את", "מה"];
-        let facets = ["/era/תנך".to_string()];
+        let books = BonusBooks::default();
 
         let mut compared = 0;
         for preset in [
@@ -4082,7 +4082,7 @@ mod tests {
                                         mode,
                                         profile: &profile,
                                         query_features: &features,
-                                        query_facets: &facets,
+                                        bonus_books: &books,
                                     };
                                     let now = coordinator.fuse_candidates(
                                         lexical.clone(),
@@ -4090,7 +4090,6 @@ mod tests {
                                         context(),
                                     );
                                     let before = fuse_before_profile_parameters(
-                                        coordinator.metadata_ranker(),
                                         lexical.clone(),
                                         semantic.clone(),
                                         context(),
@@ -4479,7 +4478,7 @@ mod tests {
                             ..RankingProfile::default()
                         },
                         query_features: &features,
-                        query_facets: &[],
+                        bonus_books: &BonusBooks::default(),
                     },
                 )
                 .iter()
@@ -4645,7 +4644,7 @@ mod tests {
                             mode,
                             profile: &profile,
                             query_features: &features,
-                            query_facets: &[],
+                            bonus_books: &BonusBooks::default(),
                         },
                     )
                 };
@@ -4698,7 +4697,7 @@ mod tests {
                     mode,
                     profile: &profile,
                     query_features: &features,
-                    query_facets: &[],
+                    bonus_books: &BonusBooks::default(),
                 },
             )
         };

@@ -764,8 +764,7 @@ struct RepeatedText {
     index: FakeResolver,
 }
 
-/// The books besides berachot that hold its line, once each. Of the mishna as it is, so the
-/// metadata bonus — which favours a primary source by its path — is the same for all.
+/// The books besides berachot that hold its line, once each.
 const COPIES: [&str; 4] = [
     "otzaria/mishna/peah.txt",
     "otzaria/mishna/demai.txt",

@@ -301,6 +301,15 @@ order, codes in list order.
   hybrid request's `foundational_books` (an Otzaria feature, empty by default) gives their lines
   the `/base` facet, for the foundational bonus, and turns the foundational-books query's facet
   into those books; with none, that query does not run.
+- **Text keys, an option.** A host that keys its own lines by their texts gives
+  `hybrid_search_pooled` the keys of the semantic lines too (`TextKeys`): called once, with the
+  lines about to be fused, after the scan is in the pool, so a host that must read their texts
+  first asks again without another scan. Without it a line the semantic side found is keyed by its
+  window-0 key, and two short lines of one text stay apart when their neighbours differ.
+- **Bonus books, an option.** A hybrid request's `ranking_books` names the books whose lines,
+  whichever side found them, get the small metadata bonuses (primary source 0.03, era 0.02,
+  category 0.02) in a ranking with `metadata_ranking_enabled` (`Best`) that is not RRF. Empty by
+  default; the engine reads nothing from a book's key or name.
 - **The host's resolver, an option** (`Engine::set_resolver`, or one search's hook through
   `hybrid_search_with_resolver`; off by default): the host wraps the key file's resolver, for
   example to move each line to where it is in the host's library now, before fusion. Rarely
