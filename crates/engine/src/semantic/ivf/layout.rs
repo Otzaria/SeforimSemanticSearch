@@ -874,6 +874,20 @@ impl IvfLayout {
         super::prefetch::willneed(&self.map, ranges)
     }
 
+    /// What of the file has been asked for with [`Self::willneed_once`]: nothing yet.
+    pub(crate) fn once_pages(&self) -> super::prefetch::OncePages {
+        super::prefetch::OncePages::by_granules(self.map.len())
+    }
+
+    /// [`Self::willneed`] for what `once`, of this file, was not asked for before.
+    pub(crate) fn willneed_once(
+        &self,
+        once: &super::prefetch::OncePages,
+        ranges: impl IntoIterator<Item = Range<usize>>,
+    ) -> usize {
+        once.willneed(&self.map, ranges)
+    }
+
     /// `query` prepared for scoring codes of this index.
     ///
     /// # Errors

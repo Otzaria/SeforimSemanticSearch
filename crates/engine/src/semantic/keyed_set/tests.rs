@@ -1378,3 +1378,27 @@ fn an_unreadable_previous_is_retired_too() {
     assert!(!set_dir.join(PREVIOUS).exists());
     assert_eq!(kept(&set_dir), (1, 1));
 }
+
+/// A filtered search asks for its pages ahead the first time, and not again while the set is
+/// open.
+#[test]
+fn a_repeated_filtered_search_asks_for_no_page_again() {
+    let dir = TempDir::new("keyed_ask_once");
+    let (set_dir, _, lines) = a_base(&dir);
+    let books: BookSet = ["id:1"].into_iter().collect();
+    let asked = |set: &KeyedSet| {
+        let before = prefetch::ASKED.get();
+        let keys: Vec<ChunkKey> = search(set, 7, Some(&books))
+            .iter()
+            .map(|hit| hit.key)
+            .collect();
+        (prefetch::ASKED.get() - before, keys)
+    };
+    let set = open(&set_dir, &lines);
+    let (first, found) = asked(&set);
+    assert!(first > 0);
+    assert_eq!(found[0], narrow_key(7));
+    assert_eq!(asked(&set), (0, found.clone()));
+    drop(set);
+    assert_eq!(asked(&open(&set_dir, &lines)), (first, found));
+}

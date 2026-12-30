@@ -64,7 +64,15 @@ pub fn willneed(map: &Mmap, ranges: impl IntoIterator<Item = Range<usize>>) -> u
     advise(map, coalesce(ranges, map.len()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The extents this thread asked for, on every platform.
+    pub(crate) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn advise(map: &Mmap, extents: Vec<Range<usize>>) -> usize {
+    #[cfg(test)]
+    ASKED.set(ASKED.get() + extents.len());
     #[cfg(unix)]
     {
         extents
@@ -82,32 +90,50 @@ fn advise(map: &Mmap, extents: Vec<Range<usize>>) -> usize {
     }
 }
 
-/// The [`PAGE`]s of a mapping already advised, so each is asked for once — the first time a
-/// search needs it — and a warm search pays no system calls for pages it already holds.
+/// The [`PAGE`]s (or [`GRANULE`]s) of a mapping already advised, so each is asked for once —
+/// the first time a search needs it — and a warm search pays no system calls for pages it
+/// already holds. Pages the OS has dropped since are not asked for again: they fault back in
+/// as they are read.
 #[derive(Debug)]
-pub struct OncePages(Box<[AtomicU64]>);
+pub struct OncePages {
+    advised: Box<[AtomicU64]>,
+    granule: usize,
+}
 
 impl OncePages {
+    /// By [`PAGE`]s, for scattered single slots of a mapping of `len` bytes.
     pub fn new(len: usize) -> Self {
-        Self(
-            (0..len.div_ceil(PAGE).div_ceil(64))
-                .map(|_| AtomicU64::new(0))
-                .collect(),
-        )
+        Self::by(len, PAGE)
     }
 
-    /// [`willneed`] for the pages of `ranges` not advised before, rounded to [`PAGE`]s.
+    /// By [`GRANULE`]s: first asked for, ranges give the extents [`willneed`] gives them.
+    pub fn by_granules(len: usize) -> Self {
+        Self::by(len, GRANULE)
+    }
+
+    fn by(len: usize, granule: usize) -> Self {
+        Self {
+            advised: (0..len.div_ceil(granule).div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            granule,
+        }
+    }
+
+    /// [`willneed`] for the pages of `ranges` not advised before.
     pub fn willneed(&self, map: &Mmap, ranges: impl IntoIterator<Item = Range<usize>>) -> usize {
-        let len = map.len();
+        let (len, granule) = (map.len(), self.granule);
         let fresh = ranges
             .into_iter()
-            .flat_map(|range| range.start / PAGE..range.end.min(len).div_ceil(PAGE))
+            .flat_map(|range| range.start / granule..range.end.min(len).div_ceil(granule))
             .filter(|&page| {
-                let bit = 1u64 << (page % 64);
-                self.0[page / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0
+                let (word, bit) = (&self.advised[page / 64], 1u64 << (page % 64));
+                // Read first: a warm search only reads.
+                word.load(Ordering::Relaxed) & bit == 0
+                    && word.fetch_or(bit, Ordering::Relaxed) & bit == 0
             })
-            .map(|page| page * PAGE..(page + 1) * PAGE);
-        advise(map, coalesce_to(fresh, len, PAGE))
+            .map(|page| page * granule..(page + 1) * granule);
+        advise(map, coalesce_to(fresh, len, granule))
     }
 }
 
@@ -189,5 +215,29 @@ mod tests {
             once.willneed(&map, std::iter::once(4 * PAGE..4 * PAGE + 1)),
             usize::from(cfg!(unix))
         );
+    }
+
+    #[test]
+    fn by_granules_the_first_asking_is_willneed_s() {
+        let dir = crate::semantic::oxv::testing::TempDir::new("once_granules");
+        let path = dir.path().join("file");
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_len(9 * GRANULE as u64 + 5).unwrap();
+        // SAFETY: a private temporary file nothing else writes.
+        let map = unsafe { Mmap::map(&file) }.unwrap();
+        // Two in one granule, one across two, one past a gap, one over the end.
+        let ranges = [
+            10..20,
+            GRANULE - 9..GRANULE - 1,
+            3 * GRANULE - 1..3 * GRANULE + 1,
+            6 * GRANULE..6 * GRANULE + 1,
+            9 * GRANULE..20 * GRANULE,
+        ];
+        let once = OncePages::by_granules(map.len());
+        assert_eq!(
+            once.willneed(&map, ranges.clone()),
+            willneed(&map, ranges.clone())
+        );
+        assert_eq!(once.willneed(&map, ranges), 0);
     }
 }

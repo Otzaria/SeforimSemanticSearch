@@ -2363,10 +2363,18 @@ mod with_fixture {
     }
 
     /// A retrain its delta left behind (a cancel or a crash after the delta's flip) installs
-    /// at the next check, before anything else, with no download.
+    /// at the next check, before anything else, with no download; the check says the set
+    /// changed, one that only plans too.
     #[test]
     fn a_retrain_left_pending_installs_at_the_next_check() {
-        let (_scratch, fixture, vectors, engine) = installed("retrain-pending");
+        for check_only in [false, true] {
+            a_pending_retrain_installs(check_only);
+        }
+    }
+
+    fn a_pending_retrain_installs(check_only: bool) {
+        let (_scratch, fixture, vectors, engine) =
+            installed(&format!("retrain-pending-{check_only}"));
         let quantizer = fixture.retrain_quantizer(30, 31);
         fixture.publish_base_on(31, &quantizer);
         let retrain = fixture.publish_delta_with_retrain(30, 31, &quantizer, |_| {});
@@ -2407,8 +2415,13 @@ mod with_fixture {
         std::fs::write(incoming.join("retrain-pending.json"), pending.to_string()).unwrap();
 
         fixture.github.clear_log();
-        let outcome = run(&request(&vectors, &fixture, 31)).unwrap();
-        assert!(outcome.packages.is_empty());
+        let outcome = run(&UpdateRequest {
+            check_only,
+            ..request(&vectors, &fixture, 31)
+        })
+        .unwrap();
+        assert!(outcome.updated && outcome.packages.is_empty());
+        assert_eq!((outcome.from, outcome.to), (Some(31), Some(31)));
         assert!(on_quantizer(&vectors, &quantizer));
         assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
         assert!(!fixture
@@ -2418,6 +2431,7 @@ mod with_fixture {
             .any(|l| l.contains("/releases/download/")));
         assert!(engine.reload().unwrap().reloaded);
         assert_eq!(hits(&engine, fixture::ADDED.1)[0].0, 2);
+        assert!(!run(&request(&vectors, &fixture, 31)).unwrap().updated);
     }
 
     // Two apps on one set: each test below starts this test binary again as the other app,

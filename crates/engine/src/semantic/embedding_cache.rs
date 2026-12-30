@@ -83,14 +83,6 @@ impl EmbeddingCache {
         );
     }
 
-    /// Clear all entries from the cache (e.g. on model change).
-    pub fn invalidate_all(&self) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-
     /// Retrieve cache statistics.
     pub fn stats(&self) -> EmbeddingCacheStats {
         let size = self
@@ -105,16 +97,6 @@ impl EmbeddingCache {
             capacity: self.max_entries,
         }
     }
-}
-
-/// Compute a 64-bit FNV-1a hash of a text string.
-pub fn compute_text_hash(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in text.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
 }
 
 #[cfg(test)]
@@ -146,17 +128,6 @@ mod tests {
         assert_eq!(cache.get("one"), None);
         assert_eq!(cache.get("two"), Some(vec![2.0]));
         assert_eq!(cache.get("three"), Some(vec![3.0]));
-    }
-
-    #[test]
-    fn test_invalidation() {
-        let cache = EmbeddingCache::new(10);
-        cache.insert("one", vec![1.0]);
-        cache.insert("two", vec![2.0]);
-
-        assert_eq!(cache.stats().size, 2);
-        cache.invalidate_all();
-        assert_eq!(cache.stats().size, 0);
     }
 
     #[test]

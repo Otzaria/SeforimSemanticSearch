@@ -527,6 +527,8 @@ struct OpenSegment {
     faiss: crate::semantic::ivf::faiss::FaissIvf,
     /// The centroids, then each list, once asked for ahead.
     prefetched: Box<[AtomicBool]>,
+    /// The pages of filtered searches' runs, once asked for ahead.
+    run_pages: prefetch::OncePages,
 }
 
 impl OpenSegment {
@@ -632,6 +634,18 @@ impl OpenSegment {
             .filter(|&list| !self.prefetched[list + 1].swap(true, Ordering::Relaxed));
         let layout = self.layout();
         layout.willneed(prefetch::lists(layout, cold, true));
+    }
+
+    /// The pages of `runs` that neither an earlier filtered search nor a whole list's
+    /// read-ahead asked for.
+    fn prefetch_runs(&self, runs: &[Run]) {
+        let cold: Vec<Run> = runs
+            .iter()
+            .filter(|run| !self.prefetched[run.list as usize + 1].load(Ordering::Relaxed))
+            .copied()
+            .collect();
+        let layout = self.layout();
+        layout.willneed_once(&self.run_pages, prefetch::runs(layout, &cold, true));
     }
 
     fn prefetch_centroids(&self) {
@@ -912,6 +926,7 @@ impl KeyedSet {
                     other => not_opened(other),
                 }
             })?;
+            let run_pages = layout.once_pages();
             segments.push(OpenSegment {
                 id: entry.id.clone(),
                 vectors,
@@ -919,6 +934,7 @@ impl KeyedSet {
                 #[cfg(feature = "faiss-ivf")]
                 faiss,
                 prefetched,
+                run_pages,
             });
         }
         bases.push(total as u32);
@@ -1320,12 +1336,7 @@ impl KeyedSet {
                 reached.runs.iter().collect()
             };
             let plain: Vec<Run> = kept.iter().map(|(run, _)| *run).collect();
-            let cold: Vec<Run> = plain
-                .iter()
-                .filter(|run| !segment.prefetched[run.list as usize + 1].load(Ordering::Relaxed))
-                .copied()
-                .collect();
-            layout.willneed(prefetch::runs(layout, &cold, true));
+            segment.prefetch_runs(&plain);
             let mut scores = Vec::with_capacity(plain.iter().map(|run| run.count as usize).sum());
             layout.scorer(&index_query)?.score_runs(&plain, &mut scores);
             let mut scores = scores.into_iter();

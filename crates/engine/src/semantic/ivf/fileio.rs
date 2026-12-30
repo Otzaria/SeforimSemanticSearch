@@ -53,6 +53,55 @@ pub(crate) fn write_all_at(file: &File, mut buf: &[u8], mut at: u64) -> io::Resu
     Ok(())
 }
 
+/// Let `file` be written out of order without its gaps being written first. NTFS keeps how
+/// far a file holds valid data, and fills everything from there to a write past it with
+/// zeros, sized beforehand or not; a sparse file's gap stays unallocated instead. Best effort:
+/// a file system without sparse files (FAT, exFAT) fills them. Elsewhere nothing to ask.
+pub(crate) fn leave_gaps(file: &File) {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                device: RawHandle,
+                code: u32,
+                input: *const c_void,
+                input_len: u32,
+                output: *mut c_void,
+                output_len: u32,
+                returned: *mut u32,
+                overlapped: *mut c_void,
+            ) -> i32;
+        }
+
+        let mut returned = 0u32;
+        // SAFETY: the handle is this open file's; the call takes no buffers (none means "make
+        // it sparse") and, the file not being opened for overlapped I/O, needs `returned`.
+        let done = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if done == 0 {
+            log::debug!("no sparse file: {}", io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = file;
+}
+
 /// Ask the OS to drop `file`'s cached pages in `at..at + len` (`len` 0: to the end). Only
 /// clean pages go, so a write is flushed first. Linux and Android; elsewhere nothing.
 pub(crate) fn drop_cached(file: &File, at: u64, len: u64) {

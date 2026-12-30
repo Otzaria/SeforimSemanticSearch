@@ -74,7 +74,14 @@ pub(crate) fn safe_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-/// Every model installed under `vectors_dir`, as its record says.
+/// The directory the package `checksum` is installed in.
+pub(crate) fn package_dir(vectors_dir: &Path, checksum: &str) -> PathBuf {
+    models_dir(vectors_dir).join(checksum)
+}
+
+/// Every model installed under `vectors_dir`, as its record says; one whose graph or
+/// tokenizer is gone is none. A file this device cannot look at counts as there: opening it
+/// says why.
 pub(crate) fn installed(vectors_dir: &Path) -> Vec<Installed> {
     let Ok(entries) = fs::read_dir(models_dir(vectors_dir)) else {
         return Vec::new();
@@ -85,8 +92,15 @@ pub(crate) fn installed(vectors_dir: &Path) -> Vec<Installed> {
             let dir = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let record: Record = serde_json::from_slice(&fs::read(dir.join(RECORD)).ok()?).ok()?;
-            (record.checksum == name && safe_name(&record.graph))
-                .then_some(Installed { dir, record })
+            let there = |file: &str| match fs::metadata(dir.join(file)) {
+                Ok(_) => true,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
+            (record.checksum == name
+                && safe_name(&record.graph)
+                && there(&record.graph)
+                && there(ONNX_TOKENIZER_FILE))
+            .then_some(Installed { dir, record })
         })
         .collect();
     found.sort_by(|a, b| a.record.checksum.cmp(&b.record.checksum));
@@ -150,7 +164,8 @@ fn local(e: impl std::fmt::Display) -> Error {
 /// Checks the files in `staging` as the package `package` (its graph `graph`) of the family
 /// the vectors declare, then moves them into place. The package checksum is computed from
 /// the files (the graph, its external data, `tokenizer.json`), so this holds the model to the
-/// vectors' identity, not to what an index says of it.
+/// vectors' identity, not to what an index says of it. A damaged install of the package gives
+/// way to it.
 pub(crate) fn install(
     vectors_dir: &Path,
     staging: &Path,
@@ -211,14 +226,10 @@ pub(crate) fn install(
     };
     let bytes = serde_json::to_vec_pretty(&record).map_err(upd)?;
     fs::write(staging.join(RECORD), bytes).map_err(local)?;
-    let dir = models_dir(vectors_dir).join(&package.checksum);
-    if dir.join(RECORD).exists() {
-        let _ = fs::remove_dir_all(staging);
-    } else {
-        let _ = fs::remove_dir_all(&dir);
-        fs::rename(staging, &dir)
-            .map_err(|e| local(format!("cannot move the model into {}: {e}", dir.display())))?;
-    }
+    let dir = package_dir(vectors_dir, &package.checksum);
+    let _ = fs::remove_dir_all(&dir);
+    fs::rename(staging, &dir)
+        .map_err(|e| local(format!("cannot move the model into {}: {e}", dir.display())))?;
     Ok(Installed { dir, record })
 }
 

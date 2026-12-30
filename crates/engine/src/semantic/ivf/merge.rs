@@ -297,6 +297,10 @@ fn write_lists(
         .open(out)
         .map_err(failed)?;
     needed.set(at);
+    // One range is written in order; several fill their regions side by side.
+    if ranges.len() > 1 {
+        fileio::leave_gaps(&file);
+    }
     reserve(&file, at).map_err(failed)?;
     fileio::write_all_at(&file, &prefix, 0).map_err(failed)?;
     let pacer = Pacer::new(&file);

@@ -169,7 +169,7 @@ Measured on 2026-12-18 from fresh clones: Apple and Android on an M-series Mac (
 two builds at a time, so the times are loose), Windows on an i7-14700 (20 jobs), Linux in
 WSL on the same PC. "Added" is what
 FAISS adds to a stripped release binary that opens an index and searches it with a
-selector (`FaissIvf::open`, `coarse`, `search`), against the same binary reading the
+selector (`FaissIvf::open`, `coarse` and a filtered search since removed), against the same binary reading the
 index's layout without FAISS.
 
 | Target | Build | `faiss` | `faiss_c` | BLAS | `omp` | Added |

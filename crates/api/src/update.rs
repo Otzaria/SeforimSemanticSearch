@@ -23,7 +23,8 @@ use otzaria_semantic_search::cancellation::CancellationToken;
 use otzaria_semantic_search::errors::{SemanticSearchError, VectorStoreError};
 use otzaria_semantic_search::file_lock::FileLock;
 use otzaria_semantic_search::semantic::keyed_set::{
-    self, KeyedSet, RetrainFiles, RetrainManifest, RETRAIN_FORMAT, RETRAIN_FORMAT_VERSION,
+    self, KeyedSet, RetrainFiles, RetrainManifest, RetrainReport, RETRAIN_FORMAT,
+    RETRAIN_FORMAT_VERSION,
 };
 use otzaria_semantic_search::semantic::official_index::readable_store_for;
 use otzaria_semantic_search::semantic::segment_set::{self, ReleaseManifest, SetInfo};
@@ -196,8 +197,9 @@ pub struct PlannedRelease {
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateOutcome {
     /// Whether the installed set changed: a release was installed, or a key file or key extras
-    /// it had lost were fetched again (`packages` is then empty and `to` is `from`). An open
-    /// engine reloads to use it.
+    /// it had lost were fetched again, or a retrain an interrupted check left was installed
+    /// (`packages` is then empty and `to` is `from`), with
+    /// [`UpdateRequest::check_only`] too. An open engine reloads to use it.
     pub updated: bool,
     /// The library version the vectors were for before; `None` when none were installed.
     pub from: Option<u32>,
@@ -665,7 +667,7 @@ impl PendingRetrain {
         vectors_dir: &Path,
         incoming: &Path,
         cancel: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<RetrainReport> {
         let (centroids, assignment) = (
             incoming.join(&self.centroids),
             incoming.join(&self.assignment),
@@ -706,17 +708,32 @@ impl PendingRetrain {
             }
             Err(_) => {}
         }
-        installed.map(|report| report.retrain_id)
+        installed
     }
 }
 
-/// The retrain a delta left pending, installed; `true` when it does not install for anything
-/// but a cancel, the disk or another install, and the set is to be replaced by its base. One
-/// for a version the set does not stand at (its delta did not install) is dropped.
-fn resume_retrain(vectors_dir: &Path, incoming: &Path, cancel: &CancellationToken) -> Result<bool> {
+/// What became of a retrain a delta left pending.
+#[derive(PartialEq, Eq)]
+enum Resumed {
+    /// There was none for the set as it stands, or the set was already on it.
+    Unchanged,
+    /// The set is now on it.
+    Installed,
+    /// It does not install, and the set is to be replaced by its base.
+    Broken,
+}
+
+/// The retrain a delta left pending, installed; [`Resumed::Broken`] when it does not install
+/// for anything but a cancel, the disk or another install. One for a version the set does not
+/// stand at (its delta did not install) is dropped.
+fn resume_retrain(
+    vectors_dir: &Path,
+    incoming: &Path,
+    cancel: &CancellationToken,
+) -> Result<Resumed> {
     let path = incoming.join(PENDING_RETRAIN);
     let Ok(bytes) = fs::read(&path) else {
-        return Ok(false);
+        return Ok(Resumed::Unchanged);
     };
     let at = keyed_set::info(vectors_dir)
         .ok()
@@ -726,7 +743,11 @@ fn resume_retrain(vectors_dir: &Path, incoming: &Path, cancel: &CancellationToke
         Ok(pending) if Some(pending.library_version) == at => pending,
         read => {
             let _ = fs::remove_file(&path);
-            return Ok(read.is_err() && at.is_some());
+            return Ok(if read.is_err() && at.is_some() {
+                Resumed::Broken
+            } else {
+                Resumed::Unchanged
+            });
         }
     };
     log::info!(
@@ -734,13 +755,17 @@ fn resume_retrain(vectors_dir: &Path, incoming: &Path, cancel: &CancellationToke
         pending.library_version
     );
     match pending.install(vectors_dir, incoming, cancel) {
-        Ok(_) => {
+        Ok(report) => {
             build_directory(vectors_dir);
-            Ok(false)
+            Ok(if report.already_applied {
+                Resumed::Unchanged
+            } else {
+                Resumed::Installed
+            })
         }
         Err(error) if is_broken_delta(&error) => {
             log::warn!("The set is replaced by a base: its retrain does not install: {error}");
-            Ok(true)
+            Ok(Resumed::Broken)
         }
         Err(error) => Err(error),
     }
@@ -903,45 +928,96 @@ fn default_package(family: &ModelIdentity) -> &ModelPackage {
         .expect("a catalogue profile has an int8 package")
 }
 
-/// The files of the profile's model still to download (`_missingModelFiles`): those an earlier
-/// check did not leave whole; `None` when the model is installed.
+/// The installed model the profile's vectors open with; `None` when there is none, or a file
+/// of the catalogue's package is gone or not of its size. The bytes are not read: opening the
+/// model checks them. An error when this device cannot look at a file.
+fn whole_model(vectors_dir: &Path, profile: &CatalogProfile) -> Result<Option<Installed>> {
+    let installed = model::installed(vectors_dir);
+    let Some(found) = model::choose(&installed, &profile.identity) else {
+        return Ok(None);
+    };
+    if found.record.checksum == default_package(&profile.identity).checksum {
+        for file in [&profile.graph, &profile.tokenizer] {
+            let path = found.dir.join(&file.name);
+            match fs::metadata(&path) {
+                Ok(there) if there.len() == file.size => {}
+                Ok(there) => {
+                    log::warn!(
+                        "{} is {} bytes, not {}: the model is installed again",
+                        path.display(),
+                        there.len(),
+                        file.size
+                    );
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(local(format!("cannot read {}: {e}", path.display()))),
+            }
+        }
+    }
+    Ok(Some(found.clone()))
+}
+
+/// The files of a model to install.
+struct MissingModel<'a> {
+    /// Those to download.
+    download: Vec<&'a CatalogFile>,
+    /// Those a damaged install of the same package still holds whole.
+    kept: Vec<&'a CatalogFile>,
+}
+
+/// The profile's model, when it is not installed whole ([`whole_model`]): its files still to
+/// download (`_missingModelFiles`), those neither an earlier check nor a damaged install left
+/// whole, by size and SHA-256.
 fn missing_model_files<'a>(
     vectors_dir: &Path,
     profile: &'a CatalogProfile,
     cancel: &CancellationToken,
-) -> Result<Option<Vec<&'a CatalogFile>>> {
-    if model::choose(&model::installed(vectors_dir), &profile.identity).is_some() {
+) -> Result<Option<MissingModel<'a>>> {
+    if whole_model(vectors_dir, profile)?.is_some() {
         return Ok(None);
     }
-    let staging = model::staging_dir(vectors_dir, &default_package(&profile.identity).checksum);
-    let mut missing = Vec::new();
+    let checksum = &default_package(&profile.identity).checksum;
+    let staging = model::staging_dir(vectors_dir, checksum);
+    let damaged = model::package_dir(vectors_dir, checksum);
+    let whole = |dir: &Path, file: &CatalogFile| -> Result<bool> {
+        let there = dir.join(&file.name);
+        Ok(fs::metadata(&there).is_ok_and(|m| m.len() == file.size)
+            && sha256_of(&there, cancel)? == file.sha256)
+    };
+    let mut missing = MissingModel {
+        download: Vec::new(),
+        kept: Vec::new(),
+    };
     for file in profile.files() {
-        let there = staging.join(&file.name);
-        let whole = fs::metadata(&there).is_ok_and(|m| m.len() == file.size)
-            && sha256_of(&there, cancel)? == file.sha256;
-        if !whole {
-            missing.push(file);
+        if whole(&staging, file)? {
+            continue;
+        }
+        if whole(&damaged, file)? {
+            missing.kept.push(file);
+        } else {
+            missing.download.push(file);
         }
     }
     Ok(Some(missing))
 }
 
 /// The profile's model, its `missing` files ([`missing_model_files`]) downloaded and the model
-/// installed when no installed one is the profile's (`_ensureModel`); the second value says
-/// whether it was installed now.
+/// installed when no whole one is (`_ensureModel`); the second value says whether it was
+/// installed now. A damaged install is touched only once everything it lacks is here.
 fn ensure_model(
     vectors_dir: &Path,
     profile: &CatalogProfile,
-    missing: Option<&[&CatalogFile]>,
+    missing: Option<&MissingModel<'_>>,
     fetcher: &Fetcher<'_>,
 ) -> Result<(Installed, bool)> {
     let family = &profile.identity;
-    if let Some(found) = model::choose(&model::installed(vectors_dir), family) {
-        return Ok((found.clone(), false));
+    if let Some(found) = whole_model(vectors_dir, profile)? {
+        return Ok((found, false));
     }
     let package = default_package(family);
     let staging = model::staging(vectors_dir, &package.checksum)?;
-    for file in missing.unwrap_or_default() {
+    for file in missing.iter().flat_map(|model| &model.download) {
         let url = profile.url_of(file);
         let path = fetcher.verified(Remote {
             url: &url,
@@ -952,6 +1028,10 @@ fn ensure_model(
     }
     if fetcher.cancel.is_cancelled() {
         return Err(Error::Cancelled);
+    }
+    let damaged = model::package_dir(vectors_dir, &package.checksum);
+    for file in missing.iter().flat_map(|model| &model.kept) {
+        fs::rename(damaged.join(&file.name), staging.join(&file.name)).map_err(local)?;
     }
     let license: Vec<String> = profile
         .license_files()
@@ -1449,7 +1529,10 @@ impl Job<'_> {
             let _ = fs::remove_file(leftover);
         }
         let retrained = match &retrain {
-            Some(retrain) => Some(retrain.install(vectors_dir, incoming, self.fetcher.cancel)?),
+            Some(retrain) => {
+                let report = retrain.install(vectors_dir, incoming, self.fetcher.cancel)?;
+                Some(report.retrain_id)
+            }
             None => None,
         };
         build_directory(vectors_dir);
@@ -1637,7 +1720,7 @@ pub fn check_for_updates(
         return Err(Error::Cancelled);
     }
     let incoming = segment_set::incoming_dir(vectors_dir);
-    let retrain_broken = resume_retrain(vectors_dir, &incoming, cancel)?;
+    let resumed = resume_retrain(vectors_dir, &incoming, cancel)?;
     // `_needsRepair`: a set this build does not open is replaced by a base, never patched or
     // kept as up to date; a damaged one counts as absent.
     let (set_info, repair) = match keyed_set::info(vectors_dir) {
@@ -1659,7 +1742,8 @@ pub fn check_for_updates(
     if !repair && !request.check_only {
         let _ = fs::remove_file(&unopened);
     }
-    let repair = repair || retrain_broken;
+    let repair = repair || resumed == Resumed::Broken;
+    let retrained = resumed == Resumed::Installed;
     let current = set_info.as_ref().map(|info| info.library_version);
     let version = request.library_version;
     let installed_family = set_info
@@ -1767,7 +1851,7 @@ pub fn check_for_updates(
     let patchable = patchable || refetch.is_some();
     let downloaded = AtomicU64::new(0);
     let outcome = |model, packages: Vec<PlannedRelease>, to| UpdateOutcome {
-        updated: !packages.is_empty(),
+        updated: retrained || !packages.is_empty(),
         from: current,
         to,
         packages,
@@ -1805,7 +1889,10 @@ pub fn check_for_updates(
         (None, None) => 0,
     };
     let missing_model = missing_model_files(vectors_dir, &profile, cancel)?;
-    let model_files = missing_model.as_deref().unwrap_or_default();
+    let model_files: &[&CatalogFile] = missing_model
+        .as_ref()
+        .map(|model| model.download.as_slice())
+        .unwrap_or_default();
     let model_bytes: u64 = model_files.iter().map(|f| f.size).sum();
     let lost_bytes: u64 = lost_files.iter().map(|(file, _)| file.size).sum();
     let bytes = model_bytes + plan_bytes + lost_bytes;
@@ -1887,7 +1974,7 @@ pub fn check_for_updates(
         build_directory(vectors_dir);
     }
     let (installed, model_installed) =
-        ensure_model(vectors_dir, &profile, missing_model.as_deref(), &fetcher)?;
+        ensure_model(vectors_dir, &profile, missing_model.as_ref(), &fetcher)?;
     model::remove_leftovers(vectors_dir);
     let model_outcome = ModelOutcome {
         label: profile.label.clone(),
@@ -1898,7 +1985,7 @@ pub fn check_for_updates(
     };
     let Some(release) = release else {
         return Ok(UpdateOutcome {
-            updated: refetch.is_some(),
+            updated: retrained || refetch.is_some(),
             ..outcome(Some(model_outcome), Vec::new(), current)
         });
     };

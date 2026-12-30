@@ -308,3 +308,51 @@ fn a_full_disk_is_its_own_error() {
         "{error}"
     );
 }
+
+/// An index of several ranges is written with its regions filling side by side, and NTFS must
+/// not write zeros up to each: the file is sparse, and a sparse file's gap takes no room.
+#[cfg(windows)]
+#[test]
+fn regions_filled_side_by_side_are_not_zeroed_first() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
+    }
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+
+    let dir = TempDir::new("ivf_merge_gaps");
+    let quantizer = Spec::random(&mut Random(1), DIM, &[0; NLIST]);
+    let base = index(&dir, "base.ivf.faiss", &quantizer, 300, 2);
+    let out = dir.join("merged");
+    write_merged_within(
+        &[&base],
+        |_, p, l, _| Ok(Some((p, l))),
+        &out,
+        (DIM + 16) * 40,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let attributes = std::fs::metadata(&out).unwrap().file_attributes();
+    assert_ne!(
+        attributes & FILE_ATTRIBUTE_SPARSE_FILE,
+        0,
+        "{attributes:#x}"
+    );
+
+    // What that saves: a last byte written alone, and what the file then takes.
+    const LEN: u64 = 64 << 20;
+    let path = dir.join("gap");
+    let file = File::create_new(&path).unwrap();
+    fileio::leave_gaps(&file);
+    reserve(&file, LEN).unwrap();
+    fileio::write_all_at(&file, &[1], LEN - 1).unwrap();
+    file.sync_all().unwrap();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0u32;
+    // SAFETY: a NUL-terminated path and a writable `high`, both outliving the call.
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    let taken = (u64::from(high) << 32) | u64::from(low);
+    assert!(taken < 1 << 20, "{taken} bytes for one written");
+}

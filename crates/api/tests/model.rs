@@ -241,6 +241,85 @@ mod with_fixture {
         assert!(log.iter().any(|l| l.ends_with("/LICENSE")), "{log:?}");
     }
 
+    /// An installed model that lost its graph or its tokenizer, or holds a cut one, is no
+    /// model: opening says so until a check can download that file, and only that file.
+    #[test]
+    fn a_damaged_model_is_downloaded_again() {
+        for (file, cut) in [
+            ("model.onnx", false),
+            ("tokenizer.json", false),
+            ("model.onnx", true),
+        ] {
+            let case = format!("{file}-{cut}");
+            let scratch = Scratch::new(&format!("damaged-{case}"));
+            let fixture = fixture::write(&scratch.0.join("fixture"));
+            let vectors = scratch.0.join("vectors");
+            let request = request(&vectors, &fixture);
+            run(&request).unwrap();
+            let model = checksum(&fixture.model_path);
+            let installed = model::models_dir(&vectors).join(&model).join(file);
+            let bytes = std::fs::read(&installed).unwrap();
+            if cut {
+                std::fs::write(&installed, &bytes[..bytes.len() / 2]).unwrap();
+            } else {
+                std::fs::remove_file(&installed).unwrap();
+            }
+            let missing = || {
+                let error = Engine::open(OpenRequest::new(&vectors)).err().unwrap();
+                assert!(matches!(error, Error::ModelMissing(_)), "{case}: {error}");
+            };
+            missing();
+            if !cut {
+                let info = Engine::vectors_info(&vectors).unwrap().unwrap();
+                assert!(info.models_installed.is_empty(), "{case}");
+            }
+
+            // Only planned: the one file, and nothing fetched.
+            let size = bytes.len() as u64;
+            fixture.github.clear_log();
+            let planned = run(&UpdateRequest {
+                check_only: true,
+                ..request.clone()
+            })
+            .unwrap();
+            let plan = planned.plan.unwrap();
+            assert_eq!((plan.bytes, plan.model_bytes), (size, size), "{case}");
+            assert!(plan.releases.is_empty() && !planned.updated, "{case}");
+            let fetched = || {
+                let mut log = fixture.github.log();
+                log.retain(|l| l.contains("/model-test/"));
+                log
+            };
+            assert!(fetched().is_empty(), "{case}: {:?}", fetched());
+
+            // It cannot be had, or comes damaged: no model still.
+            let url = format!("{}/{file}", fixture::MODEL_BASE);
+            fixture.github.remove(&url);
+            assert!(run(&request).is_err(), "{case}");
+            missing();
+            fixture.github.put(&url, bytes[..bytes.len() / 2].to_vec());
+            assert!(run(&request).is_err(), "{case}");
+            missing();
+
+            fixture.github.put(&url, bytes);
+            fixture.github.clear_log();
+            let outcome = run(&request).unwrap();
+            assert!(outcome.model.unwrap().downloaded, "{case}");
+            assert!(!outcome.updated && outcome.packages.is_empty(), "{case}");
+            assert_eq!(outcome.downloaded_bytes, size, "{case}");
+            let path = url.strip_prefix("https://").unwrap();
+            assert_eq!(fetched(), [format!("GET {path}")], "{case}");
+            assert_eq!(models(&vectors), [model], "{case}");
+            let engine = Engine::open(OpenRequest::new(&vectors)).unwrap();
+            assert_eq!(answers(&engine), (1, 2), "{case}");
+            assert_eq!(engine.model_info().license[0].text, "A", "{case}");
+
+            fixture.github.clear_log();
+            assert!(!run(&request).unwrap().model.unwrap().downloaded, "{case}");
+            assert!(fetched().is_empty(), "{case}: {:?}", fetched());
+        }
+    }
+
     /// The catalogue moves the model from the archived repository to this one: the files
     /// already downloaded are kept, and an installed model is not asked for again.
     #[test]

@@ -25,19 +25,6 @@ mod sys {
         _opaque: [u8; 0],
     }
 
-    /// `FaissSearchParameters`, and `FaissSearchParametersIVF`, aliased to it.
-    #[repr(C)]
-    pub struct FaissSearchParameters {
-        _opaque: [u8; 0],
-    }
-
-    /// `FaissIDSelector`. `FaissIDSelectorBitmap` and `…Range` are C++ subclasses with
-    /// single inheritance, so their pointers are `IDSelector` pointers.
-    #[repr(C)]
-    pub struct FaissIDSelector {
-        _opaque: [u8; 0],
-    }
-
     /// `FaissMetricType::METRIC_INNER_PRODUCT`.
     pub const METRIC_INNER_PRODUCT: c_int = 0;
     #[cfg(test)]
@@ -77,15 +64,6 @@ mod sys {
             distances: *mut f32,
             labels: *mut idx_t,
         ) -> c_int;
-        pub fn faiss_Index_search_with_params(
-            index: *const FaissIndex,
-            n: idx_t,
-            x: *const f32,
-            k: idx_t,
-            params: *const FaissSearchParameters,
-            distances: *mut f32,
-            labels: *mut idx_t,
-        ) -> c_int;
 
         pub fn faiss_IndexIVF_cast(index: *mut FaissIndex) -> *mut FaissIndex;
         pub fn faiss_IndexIVF_nlist(index: *const FaissIndex) -> usize;
@@ -104,26 +82,6 @@ mod sys {
             labels: *mut idx_t,
             store_pairs: c_int,
         ) -> c_int;
-
-        pub fn faiss_SearchParametersIVF_new_with(
-            p_sp: *mut *mut FaissSearchParameters,
-            sel: *mut FaissIDSelector,
-            nprobe: usize,
-            max_codes: usize,
-        ) -> c_int;
-        pub fn faiss_SearchParametersIVF_free(obj: *mut FaissSearchParameters);
-
-        pub fn faiss_IDSelectorBitmap_new(
-            p_sel: *mut *mut FaissIDSelector,
-            n: usize,
-            bitmap: *const u8,
-        ) -> c_int;
-        pub fn faiss_IDSelectorRange_new(
-            p_sel: *mut *mut FaissIDSelector,
-            imin: idx_t,
-            imax: idx_t,
-        ) -> c_int;
-        pub fn faiss_IDSelector_free(obj: *mut FaissIDSelector);
     }
 
     #[cfg(test)]
@@ -270,10 +228,9 @@ pub struct FaissIvf {
     ntotal: u64,
 }
 
-// SAFETY: nothing mutates the index after `open`: nprobe and the selector, or the lists
-// themselves, travel with each call. FAISS's CPU indexes
-// support concurrent `const` searches, the mapping is read-only, and the C API's error
-// slot is thread-local.
+// SAFETY: nothing mutates the index after `open`: the lists travel with each call. FAISS's
+// CPU indexes support concurrent `const` searches, the mapping is read-only, and the C API's
+// error slot is thread-local.
 unsafe impl Send for FaissIvf {}
 unsafe impl Sync for FaissIvf {}
 
@@ -380,27 +337,8 @@ impl FaissIvf {
             .collect()
     }
 
-    /// The `k` best ids for `query` among the `nprobe` nearest lists (clamped to
-    /// `1..=nlist`), best first, restricted to `selector` when one is given. Fewer than
-    /// `k` when fewer qualify.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::coarse`].
-    pub fn search(
-        &self,
-        query: &[f32],
-        k: usize,
-        nprobe: usize,
-        selector: Option<&Selector>,
-    ) -> Result<Vec<(i64, f32)>, VectorStoreError> {
-        self.check_query(query)?;
-        // SAFETY: `self.index` is live, and the query was checked against its width.
-        unsafe { search_ivf(self.index, query, k, nprobe.clamp(1, self.nlist), selector) }
-    }
-
-    /// The `k` best ids for `query` in `lists`, as [`Self::coarse`] gives them, best first:
-    /// [`Self::search`] without ranking the centroids again.
+    /// The `k` best ids for `query` in `lists`, as [`Self::coarse`] gives them, best first.
+    /// Fewer than `k` when the lists hold fewer.
     ///
     /// # Errors
     ///
@@ -491,120 +429,6 @@ fn collect(labels: &[sys::idx_t], scores: &[f32]) -> Vec<(i64, f32)> {
         .filter(|(&label, _)| label != -1)
         .map(|(&label, &score)| (label, score))
         .collect()
-}
-
-/// # Safety
-///
-/// `index` is a live IVF index and `query` holds exactly its dimension's floats.
-unsafe fn search_ivf(
-    index: NonNull<sys::FaissIndex>,
-    query: &[f32],
-    k: usize,
-    nprobe: usize,
-    selector: Option<&Selector>,
-) -> Result<Vec<(i64, f32)>, VectorStoreError> {
-    if k == 0 {
-        return Ok(Vec::new());
-    }
-    let sel = selector.map_or(ptr::null_mut(), |s| s.raw.as_ptr());
-    let mut params = ptr::null_mut();
-    // `max_codes` 0: no cap on the codes scanned.
-    check(sys::faiss_SearchParametersIVF_new_with(
-        &mut params,
-        sel,
-        nprobe,
-        0,
-    ))
-    .map_err(search_failed)?;
-    let params = ParamsGuard(params);
-    let mut scores = vec![0f32; k];
-    let mut labels = vec![-1 as sys::idx_t; k];
-    check(sys::faiss_Index_search_with_params(
-        index.as_ptr(),
-        1,
-        query.as_ptr(),
-        k as sys::idx_t,
-        params.0,
-        scores.as_mut_ptr(),
-        labels.as_mut_ptr(),
-    ))
-    .map_err(search_failed)?;
-    Ok(collect(&labels, &scores))
-}
-
-struct ParamsGuard(*mut sys::FaissSearchParameters);
-
-impl Drop for ParamsGuard {
-    fn drop(&mut self) {
-        // SAFETY: created by `faiss_SearchParametersIVF_new_with`, which does not take
-        // ownership of the selector, so freeing it leaves the selector alone.
-        unsafe { sys::faiss_SearchParametersIVF_free(self.0) }
-    }
-}
-
-/// The slots a search may return: a FAISS `IDSelector`, freed on drop.
-pub struct Selector {
-    raw: NonNull<sys::FaissIDSelector>,
-    /// The bitmap an `IDSelectorBitmap` points into; FAISS does not copy it.
-    _bitmap: Option<Box<[u8]>>,
-}
-
-// SAFETY: a selector is immutable once built, and FAISS only calls its `const`
-// `is_member`; the bitmap it reads is owned here and never written.
-unsafe impl Send for Selector {}
-unsafe impl Sync for Selector {}
-
-impl Selector {
-    /// Slot `i` is allowed when bit `i & 7` of `bitmap[i >> 3]` is set (FAISS's
-    /// `IDSelectorBitmap` order); slots past the end are not.
-    pub fn bitmap(bitmap: Box<[u8]>) -> Result<Self, VectorStoreError> {
-        let mut raw = ptr::null_mut();
-        // SAFETY: the bitmap's heap allocation does not move with the box and lives as
-        // long as the selector.
-        check(unsafe { sys::faiss_IDSelectorBitmap_new(&mut raw, bitmap.len(), bitmap.as_ptr()) })
-            .map_err(search_failed)?;
-        Self::wrap(raw, Some(bitmap))
-    }
-
-    /// Exactly `slots`, as a bitmap.
-    pub fn slots(slots: impl IntoIterator<Item = u32>) -> Result<Self, VectorStoreError> {
-        let mut bitmap = Vec::new();
-        for slot in slots {
-            let byte = (slot >> 3) as usize;
-            if byte >= bitmap.len() {
-                bitmap.resize(byte + 1, 0u8);
-            }
-            bitmap[byte] |= 1 << (slot & 7);
-        }
-        Self::bitmap(bitmap.into_boxed_slice())
-    }
-
-    /// The slots in `start..end`.
-    pub fn range(start: u32, end: u32) -> Result<Self, VectorStoreError> {
-        let mut raw = ptr::null_mut();
-        // SAFETY: `raw` is a valid out-pointer.
-        check(unsafe { sys::faiss_IDSelectorRange_new(&mut raw, start.into(), end.into()) })
-            .map_err(search_failed)?;
-        Self::wrap(raw, None)
-    }
-
-    fn wrap(
-        raw: *mut sys::FaissIDSelector,
-        bitmap: Option<Box<[u8]>>,
-    ) -> Result<Self, VectorStoreError> {
-        let raw = NonNull::new(raw).ok_or_else(|| search_failed("no selector returned".into()))?;
-        Ok(Self {
-            raw,
-            _bitmap: bitmap,
-        })
-    }
-}
-
-impl Drop for Selector {
-    fn drop(&mut self) {
-        // SAFETY: owned; `IDSelector` has a virtual destructor.
-        unsafe { sys::faiss_IDSelector_free(self.raw.as_ptr()) }
-    }
 }
 
 /// An empty `IVF{nlist},SQ8` inner-product index whose codes are of the vectors themselves

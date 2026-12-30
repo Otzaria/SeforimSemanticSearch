@@ -212,7 +212,8 @@ and the IVF layout it reads ids from.
   release after it is, replaces the set. So a fresh install and a device that took the delta
   end on one quantizer, and the later deltas apply to both. A retrain the delta left behind (a
   cancel, a crash or the disk after the delta's flip) is recorded in `incoming/` before the
-  delta installs and installed first at the next check, with no download.
+  delta installs and installed first at the next check, with no download; that check's outcome
+  is `updated`.
 - **Download** into the set's `incoming/` directory over HTTPS only, resumable (HTTP ranges),
   each file checked against its SHA-256, then the install path and the usual generation flip,
   so a crash or a lost connection leaves the old data in use. Progress is reported; the app may
@@ -228,7 +229,9 @@ and the IVF layout it reads ids from.
   goes on from where it stopped, and its waits start over whenever it got further. The space check
   counts the query model and the key directories too. A set whose index is missing or damaged is
   replaced by its base; a lost or damaged key file or key extras are fetched again on their own,
-  and an open engine's `reload` takes them up. A set this device cannot read (access denied, too
+  and an open engine's `reload` takes them up. A model whose graph or tokenizer is gone or not of
+  its size counts as not installed (`Engine::open` says `ModelMissing`): the files it lacks are
+  downloaded, and the ones it still holds whole are kept. A set this device cannot read (access denied, too
   many open files) is an I/O error and downloads nothing. A base that still does not open once
   installed is named in `<set>/base-unopened.json`, and that build does not fetch it again.
 - **The model comes from the catalogue.** The profile's files are downloaded from its

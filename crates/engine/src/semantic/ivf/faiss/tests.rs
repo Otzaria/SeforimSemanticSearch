@@ -76,14 +76,23 @@ impl Built {
         check(unsafe { sys::faiss_write_index_fname(self.0.as_ptr(), fname.as_ptr()) }).unwrap();
     }
 
-    fn search(
-        &self,
-        query: &[f32],
-        k: usize,
-        nprobe: usize,
-        selector: Option<&Selector>,
-    ) -> Vec<(i64, f32)> {
-        unsafe { search_ivf(self.0, query, k, nprobe, selector) }.unwrap()
+    /// FAISS's own search of the index in memory.
+    fn search(&self, query: &[f32], k: usize, nprobe: usize) -> Vec<(i64, f32)> {
+        let mut scores = vec![0f32; k];
+        let mut labels = vec![-1 as sys::idx_t; k];
+        unsafe {
+            sys::faiss_IndexIVF_set_nprobe(sys::faiss_IndexIVF_cast(self.0.as_ptr()), nprobe);
+            check(sys::faiss_Index_search(
+                self.0.as_ptr(),
+                1,
+                query.as_ptr(),
+                k as sys::idx_t,
+                scores.as_mut_ptr(),
+                labels.as_mut_ptr(),
+            ))
+            .unwrap();
+        }
+        collect(&labels, &scores)
     }
 }
 
@@ -101,6 +110,12 @@ fn written(name: &str, built: &Built) -> (TempDir, FaissIvf) {
     (dir, ivf)
 }
 
+/// The `k` best of the `nprobe` nearest lists, as a search asks for them.
+fn answers(ivf: &FaissIvf, query: &[f32], k: usize, nprobe: usize) -> Vec<(i64, f32)> {
+    let lists = ivf.coarse(query, nprobe).unwrap();
+    ivf.search_lists(query, k, &lists).unwrap()
+}
+
 #[test]
 fn the_mapped_index_answers_as_the_one_in_memory() {
     let built = Built::ivf();
@@ -111,19 +126,16 @@ fn the_mapped_index_answers_as_the_one_in_memory() {
     );
     for query in vectors(20, 99).chunks(DIM) {
         for nprobe in [1, 4, NLIST] {
-            let mapped = ivf.search(query, 10, nprobe, None).unwrap();
+            let mapped = answers(&ivf, query, 10, nprobe);
             assert_eq!(mapped.len(), 10);
-            assert_eq!(mapped, built.search(query, 10, nprobe, None));
-            // The lists ranked beforehand give the same.
-            let lists = ivf.coarse(query, nprobe).unwrap();
-            assert_eq!(ivf.search_lists(query, 10, &lists).unwrap(), mapped);
+            assert_eq!(mapped, built.search(query, 10, nprobe));
         }
     }
 }
 
 /// Coarser codes than SQ8 — what `--codes sq4|pq64` builds — open over the mapping and
 /// answer as in memory, with the scores the file's own bytes give
-/// ([`crate::semantic::ivf::layout::IvfLayout`]), filtered or not.
+/// ([`crate::semantic::ivf::layout::IvfLayout`]).
 #[test]
 fn compact_codes_mapped_answer_as_in_memory_and_as_their_bytes_score() {
     use crate::semantic::ivf::layout::{CodeKind, IvfLayout};
@@ -145,14 +157,9 @@ fn compact_codes_mapped_answer_as_in_memory_and_as_their_bytes_score() {
             }
         }
         assert_eq!(place.len(), N);
-        let odd = Selector::slots((0..N as u32).filter(|slot| slot % 2 == 1)).unwrap();
         for query in vectors(10, 41).chunks(DIM) {
-            let mapped = ivf.search(query, 20, NLIST, None).unwrap();
-            assert_eq!(
-                mapped,
-                built.search(query, 20, NLIST, None),
-                "{description}"
-            );
+            let mapped = answers(&ivf, query, 20, NLIST);
+            assert_eq!(mapped, built.search(query, 20, NLIST), "{description}");
             let scorer = layout.scorer(query).unwrap();
             for &(slot, score) in &mapped {
                 let (list, offset) = place[&slot];
@@ -162,16 +169,13 @@ fn compact_codes_mapped_answer_as_in_memory_and_as_their_bytes_score() {
                     "{description}: {ours} vs {score}"
                 );
             }
-            let filtered = ivf.search(query, 20, NLIST, Some(&odd)).unwrap();
-            assert_eq!(filtered, built.search(query, 20, NLIST, Some(&odd)));
-            assert!(filtered.iter().all(|&(slot, _)| slot % 2 == 1));
         }
     }
 }
 
 /// An index coding the vectors themselves (`by_residual` false) opens over the mapping,
 /// answers as in memory, and its codes score and decode from the file's bytes without the
-/// list's centroid, filtered or not.
+/// list's centroid.
 #[test]
 fn a_non_residual_index_answers_as_in_memory_and_as_its_bytes_score() {
     use crate::semantic::ivf::layout::{CodeKind, IvfLayout};
@@ -200,20 +204,16 @@ fn a_non_residual_index_answers_as_in_memory_and_as_its_bytes_score() {
         }
     }
     assert_eq!(place.len(), N);
-    let odd = Selector::slots((0..N as u32).filter(|slot| slot % 2 == 1)).unwrap();
     for query in vectors(10, 43).chunks(DIM) {
         for nprobe in [1, 4, NLIST] {
-            let mapped = ivf.search(query, 20, nprobe, None).unwrap();
-            assert_eq!(mapped, built.search(query, 20, nprobe, None));
+            let mapped = answers(&ivf, query, 20, nprobe);
+            assert_eq!(mapped, built.search(query, 20, nprobe));
             let scorer = layout.scorer(query).unwrap();
             for &(slot, score) in &mapped {
                 let (list, offset) = place[&slot];
                 let ours = scorer.score_one(list, offset);
                 assert!((ours - score).abs() < 1e-4, "{ours} vs {score}");
             }
-            let filtered = ivf.search(query, 20, nprobe, Some(&odd)).unwrap();
-            assert_eq!(filtered, built.search(query, 20, nprobe, Some(&odd)));
-            assert!(filtered.iter().all(|&(slot, _)| slot % 2 == 1));
         }
     }
 }
@@ -232,10 +232,7 @@ fn an_index_under_a_hebrew_path_opens() {
     std::fs::rename(&written, &path).unwrap();
     let ivf = FaissIvf::open(&path).unwrap();
     let query = &vectors(1, 5)[..];
-    assert_eq!(
-        ivf.search(query, 10, 4, None).unwrap(),
-        built.search(query, 10, 4, None)
-    );
+    assert_eq!(answers(&ivf, query, 10, 4), built.search(query, 10, 4));
 }
 
 #[test]
@@ -243,51 +240,17 @@ fn every_list_probed_finds_the_best_codes() {
     let built = Built::ivf();
     let (_dir, ivf) = written("exhaustive", &built);
     let query = &vectors(1, 3)[..];
-    let all = ivf.search(query, N, NLIST, None).unwrap();
+    let all = answers(&ivf, query, N, NLIST);
     assert_eq!(all.len(), N, "every slot once");
     assert!(all.windows(2).all(|w| w[0].1 >= w[1].1));
     let mut slots: Vec<i64> = all.iter().map(|&(slot, _)| slot).collect();
     slots.sort_unstable();
     assert!(slots.iter().copied().eq(0..N as i64));
-    assert_eq!(ivf.search(query, 10, NLIST, None).unwrap(), all[..10]);
-}
-
-#[test]
-fn a_selector_admits_only_its_slots_and_keeps_their_order() {
-    let built = Built::ivf();
-    let (_dir, ivf) = written("selector", &built);
-    let allowed: Vec<u32> = (0..N as u32).filter(|slot| slot % 37 == 5).collect();
-    let bitmap = Selector::slots(allowed.iter().copied()).unwrap();
-    let range = Selector::range(500, 540).unwrap();
-    for query in vectors(10, 11).chunks(DIM) {
-        let ranked = ivf.search(query, N, NLIST, None).unwrap();
-        let expect = |admit: &dyn Fn(u32) -> bool| -> Vec<(i64, f32)> {
-            ranked
-                .iter()
-                .copied()
-                .filter(|&(slot, _)| admit(slot as u32))
-                .take(10)
-                .collect()
-        };
-        let filtered = ivf.search(query, 10, NLIST, Some(&bitmap)).unwrap();
-        assert_eq!(filtered, expect(&|slot| allowed.contains(&slot)));
-        let filtered = ivf.search(query, 10, NLIST, Some(&range)).unwrap();
-        assert_eq!(filtered, expect(&|slot| (500..540).contains(&slot)));
-        // Fewer allowed than asked for: what there is, no padding.
-        let few = Selector::slots([3, 1999]).unwrap();
-        assert_eq!(ivf.search(query, 10, NLIST, Some(&few)).unwrap().len(), 2);
-    }
-}
-
-#[test]
-fn the_bitmap_is_in_faiss_bit_order() {
-    // Slot 10 is bit 2 of byte 1.
-    let built = Built::ivf();
-    let (_dir, ivf) = written("bit_order", &built);
-    let selector = Selector::bitmap(vec![0, 0b100].into_boxed_slice()).unwrap();
-    let query = &vectors(1, 5)[..];
-    let found = ivf.search(query, 5, NLIST, Some(&selector)).unwrap();
-    assert_eq!(found.iter().map(|&(s, _)| s).collect::<Vec<_>>(), [10]);
+    assert_eq!(answers(&ivf, query, 10, NLIST), all[..10]);
+    // Fewer in the lists than asked for: what there is, no padding.
+    let few = answers(&ivf, query, N, 1);
+    assert!(!few.is_empty() && few.len() < N);
+    assert!(few.iter().all(|&(slot, _)| slot >= 0));
 }
 
 #[test]
@@ -315,7 +278,7 @@ fn queries_of_the_wrong_width_are_refused() {
     let (_dir, ivf) = written("width", &built);
     let short = vec![0f32; DIM - 1];
     assert!(matches!(
-        ivf.search(&short, 5, 4, None),
+        ivf.search_lists(&short, 5, &[(0, 0.0)]),
         Err(VectorStoreError::DimensionMismatch {
             store_dim: 16,
             vector_dim: 15
@@ -325,7 +288,7 @@ fn queries_of_the_wrong_width_are_refused() {
         ivf.coarse(&short, 4),
         Err(VectorStoreError::DimensionMismatch { .. })
     ));
-    assert!(ivf.search(&vectors(1, 1), 0, 4, None).unwrap().is_empty());
+    assert!(answers(&ivf, &vectors(1, 1), 0, 4).is_empty());
 }
 
 #[test]
@@ -368,7 +331,7 @@ fn ids_past_32_bits_come_back_whole() {
         1 << 33,
     );
     let (_dir, ivf) = written("wide_ids", &built);
-    let found = ivf.search(&vectors(1, 2), 3, NLIST, None).unwrap();
+    let found = answers(&ivf, &vectors(1, 2), 3, NLIST);
     assert!(found.iter().all(|&(id, _)| id >= 1 << 33), "{found:?}");
 }
 
@@ -379,12 +342,12 @@ fn searches_share_one_index_across_threads() {
     let queries = vectors(32, 17);
     let serial: Vec<_> = queries
         .chunks(DIM)
-        .map(|q| ivf.search(q, 10, 4, None).unwrap())
+        .map(|q| answers(&ivf, q, 10, 4))
         .collect();
     let parallel: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = queries
             .chunks(DIM)
-            .map(|q| scope.spawn(|| ivf.search(q, 10, 4, None).unwrap()))
+            .map(|q| scope.spawn(|| answers(&ivf, q, 10, 4)))
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -446,7 +409,7 @@ fn the_real_index_answers_as_python_faiss() {
         const TOLERANCE: f64 = 1e-5;
         let (mut swapped, mut mismatched, mut max_delta) = (0usize, 0usize, 0f64);
         for (q, query) in queries.chunks(ivf.dim()).enumerate() {
-            let found = ivf.search(query, k, nprobe, None).unwrap();
+            let found = answers(&ivf, query, k, nprobe);
             let want: Vec<(i64, f64)> = expected["ids"][q]
                 .as_array()
                 .unwrap()
@@ -483,7 +446,7 @@ fn the_real_index_answers_as_python_faiss() {
         for pass in 0..5 {
             for query in queries.chunks(ivf.dim()) {
                 let t = std::time::Instant::now();
-                std::hint::black_box(ivf.search(query, k, nprobe, None).unwrap());
+                std::hint::black_box(answers(&ivf, query, k, nprobe));
                 if pass >= 2 {
                     times.push(t.elapsed());
                 }
